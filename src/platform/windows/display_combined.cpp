@@ -138,8 +138,8 @@ namespace platf::dxgi {
         for (auto &child : children) {
           child.capture_thread = std::thread {&impl_t::capture_child, this, std::ref(child)};
         }
-      } catch (const std::system_error &error) {
-        BOOST_LOG(error) << "Failed to start a combined output capture thread: "sv << error.what();
+      } catch (const std::system_error &exception) {
+        BOOST_LOG(error) << "Failed to start a combined output capture thread: "sv << exception.what();
         stop();
         return false;
       }
