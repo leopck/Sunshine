@@ -144,6 +144,10 @@ Only the worker calls `OpenClipboard`, `GetClipboardData`, `EmptyClipboard`,
 runs there before OLE and window creation. The integration can throw from that
 void callback to make `start()` fail.
 
+The caller must provide a desktop in a window station where it has
+`WINSTA_ACCESSCLIPBOARD` access. Without that access,
+`GetClipboardSequenceNumber()` returns zero and `start()` fails.
+
 All messages forwarded to `DefWindowProcW` retain their original `WPARAM`
 and `LPARAM`. Creation and non-client messages use these parameters; replacing
 them with zero violates the Windows callback contract.

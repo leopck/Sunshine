@@ -147,6 +147,14 @@ public:
   std::filesystem::path root;
 };
 
+void logClipboardSequence(const char *location) {
+  SetLastError(ERROR_SUCCESS);
+  const auto sequence = GetClipboardSequenceNumber();
+  const auto error = GetLastError();
+  std::cerr << location << ": clipboard sequence=" << sequence
+            << ", last-error=" << error << '\n';
+}
+
 void syncDesktop() {
   HDESK desktop = OpenInputDesktop(DF_ALLOWOTHERACCOUNTHOOK, FALSE, GENERIC_ALL);
   if (!desktop) {
@@ -160,10 +168,12 @@ void syncDesktop() {
     CloseDesktop(desktop);
     throw std::system_error(static_cast<int>(error), std::system_category(), "SetThreadDesktop");
   }
+  logClipboardSequence("After desktop synchronization");
   CloseDesktop(desktop);
 }
 
 bool attach(Manager &manager, Outbox &outbox) {
+  logClipboardSequence("Before desktop synchronization");
   return manager.start([&outbox](std::uint32_t format, std::uint64_t total, int fd) {
     outbox.capture(format, total, fd);
   }, syncDesktop, [](const char *stage, std::uint32_t nativeError) {
