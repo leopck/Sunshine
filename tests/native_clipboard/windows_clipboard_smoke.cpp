@@ -265,6 +265,12 @@ void append32(Bytes &bytes, std::uint32_t value) {
   }
 }
 
+void append64(Bytes &bytes, std::uint64_t value) {
+  for (int shift = 0; shift < 64; shift += 8) {
+    bytes.push_back(static_cast<std::uint8_t>(value >> shift));
+  }
+}
+
 template<typename Value>
 Value readLittle(const Bytes &bytes, std::size_t offset) {
   Value value {};
@@ -393,6 +399,44 @@ protected:
     }
   }
 };
+
+TEST_F(NativeClipboardTest, ReceivesBeforeAnyLocalCapture) {
+  Manager receiver;
+  Outbox echo;
+  ASSERT_TRUE(attach(receiver, echo));
+  ASSERT_TRUE(receiver.running());
+  std::this_thread::sleep_for(std::chrono::milliseconds(150));
+  EXPECT_FALSE(echo.available());
+
+  const auto expected = wideBytes(L"Host first: \u03bb\u03c6\U0001F409");
+  const auto total = static_cast<std::uint64_t>(48 + expected.size());
+  Bytes packet {
+    'P', 'C', 'B', 'B',
+    1, 0,
+    1, 0,
+    32, 0, 0, 0,
+    1, 0, 0, 0,
+  };
+  append64(packet, total);
+  append64(packet, 0);
+  append32(packet, 1);
+  append32(packet, 0);
+  append64(packet, static_cast<std::uint64_t>(expected.size()));
+  packet.insert(packet.end(), expected.begin(), expected.end());
+  ASSERT_EQ(packet.size(), total);
+
+  auto received = descriptorFor(
+      std::filesystem::temp_directory_path() / L"sunshine-native-initial-receive.bin", packet);
+  ASSERT_TRUE(receiver.applyRemote(productivity::clipboard::kSnapshotFormatId,
+                                   total, received.release()));
+  ASSERT_TRUE(waitUntil([&expected] {
+    return getBytes(CF_UNICODETEXT) == std::optional<Bytes> {expected};
+  }));
+  ASSERT_EQ(getBytes(CF_UNICODETEXT), std::optional<Bytes> {expected});
+  std::this_thread::sleep_for(std::chrono::milliseconds(150));
+  EXPECT_FALSE(echo.available());
+  receiver.stop();
+}
 
 TEST_F(NativeClipboardTest, SilentlyStartsThenPreservesUnicodeInBothDirections) {
   Manager source;
