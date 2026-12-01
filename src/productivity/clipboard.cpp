@@ -1752,7 +1752,7 @@ struct Manager::Impl {
     return DefWindowProcW(window, message, wparam, lparam);
   }
 
-  LRESULT handleMessage(HWND window, UINT message, WPARAM, LPARAM) {
+  LRESULT handleMessage(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
     switch (message) {
     case kMessageStop:
       stopping = true;
@@ -1771,7 +1771,7 @@ struct Manager::Impl {
       }
       return 0;
     default:
-      return DefWindowProcW(window, message, 0, 0);
+      return DefWindowProcW(window, message, wparam, lparam);
     }
   }
 

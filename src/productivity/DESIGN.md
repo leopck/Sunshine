@@ -144,6 +144,10 @@ Only the worker calls `OpenClipboard`, `GetClipboardData`, `EmptyClipboard`,
 runs there before OLE and window creation. The integration can throw from that
 void callback to make `start()` fail.
 
+All messages forwarded to `DefWindowProcW` retain their original `WPARAM`
+and `LPARAM`. Creation and non-client messages use these parameters; replacing
+them with zero violates the Windows callback contract.
+
 `start()` installs its listener and records a silent sequence baseline. It
 never sends the content already present. Later notifications are coalesced
 for 50 ms. `OpenClipboard` has ten attempts with 5 ms sleeps between attempts.
