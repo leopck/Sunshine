@@ -1,0 +1,226 @@
+# Native clipboard core
+
+`clipboard.h` is the complete public interface. The core has no Qt or
+Sunshine types. It uses the Windows desktop directly and runs on a dedicated
+STA worker.
+
+```cpp
+productivity::clipboard::Manager clipboard;
+
+bool started = clipboard.start(
+    [](std::uint32_t formatId, std::uint64_t totalBytes, int fd) {
+      // Queue the fd to the transport without blocking this worker.
+      transportSend(formatId, totalBytes, fd);
+    },
+    [] {
+      // Optional. For example, attach this thread to the input desktop.
+      syncThreadDesktop();
+    });
+
+// The transport callback transfers the fd here, without closing it.
+bool queued = clipboard.applyRemote(formatId, totalBytes, fd);
+
+clipboard.stop();
+```
+
+A `SendCallback` invocation owns `fd` on every path. `applyRemote` also takes
+ownership on every path. Its `false` result means the manager already closed
+the descriptor. Its `true` result only means the complete transfer was queued.
+The descriptor is binary, seekable, and positioned at zero. `totalBytes` is its
+exact length. The receiving integration must not close the fd after passing it
+to either function.
+
+Use `start()` only after the transport is ready. Stop it before tearing down
+the transport callback's captured state. `stop()` is idempotent. A completed
+SendCallback returns before an ordinary joining `stop()` returns.
+
+The public format IDs and size limits are namespace constants:
+
+| Item | Limit |
+|---|---:|
+| Ordinary snapshot, including wire headers | 64 MiB |
+| File archive, including wire headers | 1 GiB |
+| Aggregate source file bytes | 1 GiB |
+| Single file | 1 GiB, subject to the archive cap |
+| File records, including directories | 256 |
+| Relative path depth | 32 components |
+| Relative UTF-8 path | 1,024 bytes |
+| Filename component | 255 UTF-16 units |
+| Remote transfers waiting behind the active one | 2 |
+| Cloned CF_HDROP path list | 16 MiB |
+
+## Portable wire format
+
+All integers are little endian. There is no padding between fields or records.
+Do not write a native struct to the fd. Every parser checks that the fd length,
+the declared archive length, and the sum of record lengths agree exactly.
+
+Both format IDs start with this 32-byte header:
+
+| Size | Field |
+|---:|---|
+| 4 | ASCII magic `PCBB` |
+| 2 | Version, exactly 1 |
+| 2 | Operation: 1 for snapshot, 2 for files |
+| 4 | Common header size, exactly 32 |
+| 4 | Entry count |
+| 8 | Exact complete archive byte count |
+| 8 | Reserved, exactly zero |
+
+The operation must equal the transport format ID. Unknown versions,
+operations, reserved values, counts, and trailing bytes are rejected.
+
+### Format ID 1: ordinary snapshot
+
+Each entry has a 16-byte header followed immediately by its data:
+
+| Size | Field |
+|---:|---|
+| 4 | Representation kind |
+| 4 | Reserved, exactly zero |
+| 8 | Data byte count |
+| variable | Exact representation bytes |
+
+Kinds are:
+
+| Kind | Windows representation | Wire data |
+|---:|---|---|
+| 1 | `CF_UNICODETEXT` | Exact UTF-16LE allocation bytes, including the final NUL |
+| 2 | Registered `HTML Format` | Full original CF_HTML bytes, not just the fragment |
+| 3 | Registered `Rich Text Format` | Exact RTF bytes |
+| 4 | `CF_DIB` | Packed DIB bytes, with no BMP file header |
+| 5 | Registered `PNG` | Exact PNG bytes |
+| 6 | Registered `JPEG` | Exact JPEG bytes |
+| 7 | Registered `JFIF` | Exact JFIF bytes |
+
+A snapshot has one through seven unique kinds. Both JPEG names can coexist.
+Capture clones every supported representation that is present. It does not
+drop images or rich text when text is also present. Failure to clone one
+available representation discards the whole local snapshot.
+
+`CF_HDROP` has priority. If it is present but invalid or cannot be staged, the
+module does not send the other representations as a fallback.
+
+### Format ID 2: staged file archive
+
+Every entry has this 64-byte record header. The relative UTF-8 name follows
+immediately. Regular file bytes follow the name. Directories have no file data.
+
+| Size | Field |
+|---:|---|
+| 4 | Kind: 1 regular file, 2 directory |
+| 4 | Flags; only bit 0, read-only, is defined |
+| 4 | UTF-8 name byte count |
+| 4 | Signed parent index; -1 for a selected top-level entry |
+| 8 | Exact file size; zero for directories |
+| 8 | `lastWrite` time as a raw 64-bit Windows `FILETIME` value |
+| 32 | SHA-256 of exact file bytes; all zero for directories |
+| variable | Normalized UTF-8 relative name |
+| variable | Exact file bytes for kind 1 |
+
+Parents precede children and must be directories. A child's name starts with
+its parent's name and one `/`. Top-level names have one component. This makes
+parent relationships and top-level publication unambiguous without absolute
+paths. Empty files are valid and use the standard empty SHA-256 digest.
+
+Source absolute paths never enter the archive. Only the normalized relative
+name, type, read-only bit, size, modification time, digest, and bytes cross the
+transport. ACLs, owners, EFS state, alternate streams, and hard-link identity
+are not preserved. Hard-linked inputs are copied as independent files.
+
+## Clipboard and staging invariants
+
+Only the worker calls `OpenClipboard`, `GetClipboardData`, `EmptyClipboard`,
+`SetClipboardData`, OLE, and sequence-number APIs. The desktop callback also
+runs there before OLE and window creation. The integration can throw from that
+void callback to make `start()` fail.
+
+`start()` installs its listener and records a silent sequence baseline. It
+never sends the content already present. Later notifications are coalesced
+for 50 ms. `OpenClipboard` has ten attempts with 5 ms sleeps between attempts.
+A failed local capture receives one deferred retry. A later clipboard
+notification resets that retry state.
+
+Clipboard global memory is cloned before `CloseClipboard`. File paths are
+cloned before `CloseClipboard`, but file contents are read afterward. No
+transport or queue mutex is held while the clipboard is open or during file
+I/O.
+
+Before applying a remote transfer, the worker stages and validates everything.
+It also checks that no newer local sequence exists. It checks the sequence
+again while the clipboard is open, immediately before `EmptyClipboard`.
+All receiving `HGLOBAL` objects are allocated before that point.
+
+After `EmptyClipboard`, Windows owns each handle passed successfully to
+`SetClipboardData`. If a later set fails, the worker empties the partial remote
+set. The old clipboard cannot be restored after emptying it. Failure therefore
+leaves an empty clipboard, never a mixed or partial remote snapshot.
+
+The worker records the exact sequence produced by a remote application. It
+suppresses only that sequence. It does not deduplicate equal external content.
+A different sequence is always a new local revision.
+
+For incoming files, each operation gets a random directory below the user's
+temporary directory:
+
+```text
+ProductivityClipboard-<random>/
+  payload/              Selected relative entries
+  parts/<index>.part    Incomplete regular files
+```
+
+The receiver validates names before creating entries. It rejects absolute,
+drive, UNC, empty, `.` and `..` paths. It rejects backslashes, colons and ADS,
+invalid UTF-8, oversized paths, reserved device names, and case-insensitive
+duplicates. The same checks apply to source leaf names during capture.
+
+Files stream through `.part` files under a hard size cap. Exact length and
+SHA-256 must match. A completed file is closed and renamed to its final path
+on the same volume. Directories are created from validated parent records.
+File metadata is applied after rename. Directory metadata is applied in
+reverse order after all children exist. The worker publishes only top-level
+absolute paths below `payload` in a UTF-16, double-NUL `DROPFILES` list.
+`Preferred DropEffect` is set to `DROPEFFECT_COPY` when registration succeeds.
+
+A published generation remains available for later local pastes. It is removed
+only after another clipboard revision supersedes it. Failed or stopped
+incomplete staging is removed without touching source paths. A completed
+published generation remains on disk across `stop()` so existing clipboard
+paths stay valid. It becomes eligible for removal on a later superseding
+revision. This intentional lifetime can leave a valid published generation in
+the temporary directory after process exit.
+
+File capture opens final entries without following reparse points. It rejects
+reparse points, symbolic links, junctions, devices, and non-disk handles.
+Recursive enumeration rejects reparse entries before descending. Exact reads,
+one-byte EOF checks, and before/after size and modification checks detect
+truncation and growth. Such a change rejects the snapshot instead of sending a
+short or inconsistent archive.
+
+## Deliberate omissions and operating limits
+
+The following data is ignored rather than cloned as an opaque handle:
+
+- `CFSTR_FILEDESCRIPTORW` and `CFSTR_FILECONTENTS` virtual OLE files;
+- `IStorage` content and OLE object graphs;
+- shell PIDLs and Shell ID-list arrays;
+- arbitrary registered or private formats;
+- `CF_BITMAP`, palettes, owner-display formats, and metafiles.
+
+A clipboard containing only virtual OLE files therefore produces no file
+transfer. The core never reports those files as successfully staged. Complete
+bounded indexed `IStream`/`HGLOBAL` support would require a separate OLE data
+object implementation.
+
+`GetClipboardData` can invoke a faulty delayed renderer and block the worker
+indefinitely. The worker protects the transport and UI threads, but an
+in-process module cannot impose a hard timeout on such a renderer. A helper
+process is required if that hard timeout becomes a requirement.
+
+The desktop callback is a start-time synchronization point, not an automatic
+desktop-change monitor. On a desktop migration, stop and recreate the manager
+with the callback supplied by the hosting application.
+
+The file uses Win32 and CNG. Link `user32`, `ole32`, and `bcrypt` with the normal
+Microsoft CRT. No OpenSSL, Qt, Sunshine, archive library, or image codec is
+needed.

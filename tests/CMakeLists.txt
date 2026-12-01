@@ -177,6 +177,12 @@ set(SUNSHINE_SOURCES
 # remove main.cpp from the list of sources
 list(REMOVE_ITEM SUNSHINE_SOURCES ${CMAKE_SOURCE_DIR}/src/main.cpp)
 
+if(WIN32)
+    # The transport tests provide an isolated clipboard-manager fake. Do not link
+    # the real Windows desktop/clipboard worker into this protocol test target.
+    list(REMOVE_ITEM SUNSHINE_SOURCES ${CMAKE_SOURCE_DIR}/src/productivity/clipboard.cpp)
+endif()
+
 add_executable(${PROJECT_NAME}
         ${TEST_SOURCES}
         ${SUNSHINE_SOURCES})

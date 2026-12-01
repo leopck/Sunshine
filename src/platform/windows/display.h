@@ -210,6 +210,41 @@ namespace platf::dxgi {
    */
   fp16_transfer_e select_fp16_transfer(DXGI_FORMAT format, bool hdr, bool gamma_encoded_sdr);
 
+  /**
+   * @brief D3D-backed captured image shared by capture and encoder devices.
+   */
+  struct img_d3d_t: public platf::img_t {
+    texture2d_t capture_texture;  ///< Capture texture.
+    render_target_t capture_rt;  ///< Capture render target.
+    keyed_mutex_t capture_mutex;  ///< Mutex synchronizing shared-texture access.
+
+    HANDLE encoder_texture_handle = {};  ///< NT handle used to open the texture on another device.
+
+    bool dummy = false;  ///< Whether this image contains only fallback content.
+    bool blank = true;  ///< Whether this image has no captured content.
+    uint32_t id = 0;  ///< Identifier used to cache encoder resources for this image.
+    DXGI_FORMAT format;  ///< Format of the capture texture.
+
+    ~img_d3d_t() override;
+  };
+
+  /**
+   * @brief Scoped owner of a keyed-mutex acquisition on a shared texture.
+   */
+  struct texture_lock_helper {
+    keyed_mutex_t _mutex;  ///< Referenced keyed mutex.
+    bool _locked = false;  ///< Whether this helper owns an acquisition.
+
+    texture_lock_helper(const texture_lock_helper &) = delete;
+    texture_lock_helper &operator=(const texture_lock_helper &) = delete;
+    texture_lock_helper(texture_lock_helper &&other);
+    texture_lock_helper &operator=(texture_lock_helper &&other);
+    explicit texture_lock_helper(IDXGIKeyedMutex *mutex);
+    ~texture_lock_helper();
+
+    bool lock();
+  };
+
   class hwdevice_t;
 
   /**
@@ -344,9 +379,10 @@ namespace platf::dxgi {
      *
      * @param config Configuration values to apply.
      * @param display_name Display name.
+     * @param ignore_adapter_filter Whether all adapters may satisfy output selection.
      * @return 0 on success; nonzero or negative platform status on failure.
      */
-    int init(const ::video::config_t &config, const std::string &display_name);
+    int init(const ::video::config_t &config, const std::string &display_name, bool ignore_adapter_filter = false);
 
     capture_e capture(const push_captured_image_cb_t &push_captured_image_cb, const pull_free_image_cb_t &pull_free_image_cb, bool *cursor) override;
 
@@ -716,9 +752,10 @@ namespace platf::dxgi {
      *
      * @param config Configuration values to apply.
      * @param display_name Display name.
+     * @param ignore_adapter_filter Whether all adapters may satisfy output selection.
      * @return 0 on success; nonzero or negative platform status on failure.
      */
-    int init(const ::video::config_t &config, const std::string &display_name);
+    int init(const ::video::config_t &config, const std::string &display_name, bool ignore_adapter_filter = false);
     /**
      * @brief Capture a display frame into the provided image object.
      *
@@ -752,6 +789,28 @@ namespace platf::dxgi {
     texture2d_t old_surface_delayed_destruction;  ///< Old surface delayed destruction.
     std::chrono::steady_clock::time_point old_surface_timestamp;  ///< Old surface timestamp.
     std::variant<std::monostate, texture2d_t, std::shared_ptr<platf::img_t>> last_frame_variant;  ///< Last frame variant.
+  };
+
+  /**
+   * @brief Composite every attached output into one VRAM-backed virtual desktop.
+   */
+  class display_combined_vram_t final: public display_vram_t {
+  public:
+    static constexpr std::string_view combined_display_name = "*/*moonlight-combined*";
+
+    display_combined_vram_t();
+    ~display_combined_vram_t() override;
+
+    int init(const ::video::config_t &config, const std::string &display_name);
+    capture_e capture(const push_captured_image_cb_t &push_captured_image_cb, const pull_free_image_cb_t &pull_free_image_cb, bool *cursor) override;
+
+  protected:
+    capture_e snapshot(const pull_free_image_cb_t &pull_free_image_cb, std::shared_ptr<platf::img_t> &img_out, std::chrono::milliseconds timeout, bool cursor_visible) override;
+    capture_e release_snapshot() override;
+
+  private:
+    struct impl_t;
+    std::unique_ptr<impl_t> impl;
   };
 
   /**

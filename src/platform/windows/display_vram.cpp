@@ -164,111 +164,53 @@ namespace platf::dxgi {
     return gamma_encoded_sdr ? gamma_encoded : linear;
   }
 
-  /**
-   * @brief D3D-backed captured image and duplication metadata.
-   */
-  struct img_d3d_t: public platf::img_t {
-    // These objects are owned by the display_t's ID3D11Device
-    texture2d_t capture_texture;  ///< Capture texture.
-    render_target_t capture_rt;  ///< Capture rt.
-    keyed_mutex_t capture_mutex;  ///< Capture mutex.
-
-    // This is the shared handle used by hwdevice_t to open capture_texture
-    HANDLE encoder_texture_handle = {};  ///< Encoder texture handle.
-
-    // Set to true if the image corresponds to a dummy texture used prior to
-    // the first successful capture of a desktop frame
-    bool dummy = false;  ///< Whether this image is a dummy placeholder.
-
-    // Set to true if the image is blank (contains no content at all, including a cursor)
-    bool blank = true;  ///< Whether the texture currently contains a blank frame.
-
-    // Unique identifier for this image
-    uint32_t id = 0;  ///< Unique identifier used to cache encoder resources for this image.
-
-    // DXGI format of this image texture
-    DXGI_FORMAT format;  ///< DXGI format of the captured texture.
-
-    virtual ~img_d3d_t() override {
-      if (encoder_texture_handle) {
-        CloseHandle(encoder_texture_handle);
-      }
-    };
-  };
-
-  /**
-   * @brief Keyed-mutex guard used while sharing a D3D texture.
-   */
-  struct texture_lock_helper {
-    keyed_mutex_t _mutex;  ///< D3D keyed mutex acquired for shared-texture access.
-    bool _locked = false;  ///< Whether the keyed mutex is currently locked.
-
-    texture_lock_helper(const texture_lock_helper &) = delete;
-    texture_lock_helper &operator=(const texture_lock_helper &) = delete;
-
-    /**
-     * @brief Move a keyed-mutex lock helper while preserving lock ownership.
-     *
-     * @param other Helper whose acquired keyed mutex is transferred.
-     */
-    texture_lock_helper(texture_lock_helper &&other):
-        _locked {other._locked} {
-      _mutex.reset(other._mutex.release());
-      other._locked = false;
+  img_d3d_t::~img_d3d_t() {
+    if (encoder_texture_handle) {
+      CloseHandle(encoder_texture_handle);
     }
+  }
 
-    /**
-     * @brief Assign state from another instance while preserving ownership semantics.
-     *
-     * @param other Source object whose state is copied or moved into this object.
-     * @return Reference or value produced by the operator.
-     */
-    texture_lock_helper &operator=(texture_lock_helper &&other) {
-      if (_locked) {
-        _mutex->ReleaseSync(0);
-      }
-      _mutex.reset(other._mutex.release());
-      _locked = other._locked;
-      other._locked = false;
-      return *this;
-    }
+  texture_lock_helper::texture_lock_helper(texture_lock_helper &&other):
+      _locked {other._locked} {
+    _mutex.reset(other._mutex.release());
+    other._locked = false;
+  }
 
-    /**
-     * @brief Explicitly acquire a D3D keyed mutex for scoped texture access.
-     *
-     * @param mutex Keyed mutex to acquire for texture access.
-     */
-    explicit texture_lock_helper(IDXGIKeyedMutex *mutex):
-        _mutex(mutex) {
-      if (_mutex) {
-        _mutex->AddRef();
-      }
+  texture_lock_helper &texture_lock_helper::operator=(texture_lock_helper &&other) {
+    if (_locked) {
+      _mutex->ReleaseSync(0);
     }
+    _mutex.reset(other._mutex.release());
+    _locked = other._locked;
+    other._locked = false;
+    return *this;
+  }
 
-    ~texture_lock_helper() {
-      if (_locked) {
-        _mutex->ReleaseSync(0);
-      }
+  texture_lock_helper::texture_lock_helper(IDXGIKeyedMutex *mutex):
+      _mutex(mutex) {
+    if (_mutex) {
+      _mutex->AddRef();
     }
+  }
 
-    /**
-     * @brief Acquire the underlying lock or keyed mutex.
-     *
-     * @return True when the keyed mutex is acquired.
-     */
-    bool lock() {
-      if (_locked) {
-        return true;
-      }
-      HRESULT status = _mutex->AcquireSync(0, INFINITE);
-      if (status == S_OK) {
-        _locked = true;
-      } else {
-        BOOST_LOG(error) << "Failed to acquire texture mutex [0x"sv << util::hex(status).to_string_view() << ']';
-      }
-      return _locked;
+  texture_lock_helper::~texture_lock_helper() {
+    if (_locked) {
+      _mutex->ReleaseSync(0);
     }
-  };
+  }
+
+  bool texture_lock_helper::lock() {
+    if (_locked) {
+      return true;
+    }
+    HRESULT status = _mutex->AcquireSync(0, INFINITE);
+    if (status == S_OK) {
+      _locked = true;
+    } else {
+      BOOST_LOG(error) << "Failed to acquire texture mutex [0x"sv << util::hex(status).to_string_view() << ']';
+    }
+    return _locked;
+  }
 
   /**
    * @brief Convert DXGI cursor mask bytes into pixels for XOR blending.
@@ -1775,8 +1717,8 @@ namespace platf::dxgi {
     return dup.release_frame();
   }
 
-  int display_ddup_vram_t::init(const ::video::config_t &config, const std::string &display_name) {
-    if (display_base_t::init(config, display_name) || dup.init(this, config)) {
+  int display_ddup_vram_t::init(const ::video::config_t &config, const std::string &display_name, bool ignore_adapter_filter) {
+    if (display_base_t::init(config, display_name, ignore_adapter_filter) || dup.init(this, config)) {
       return -1;
     }
 

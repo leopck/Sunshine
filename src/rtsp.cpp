@@ -34,6 +34,10 @@ extern "C" {
 #include "sync.h"
 #include "video.h"
 
+#ifdef _WIN32
+  #include <windows.h>
+#endif
+
 namespace asio = boost::asio;
 
 using asio::ip::tcp;
@@ -893,8 +897,19 @@ namespace rtsp_stream {
 
     std::stringstream ss;
 
-    // Tell the client about our supported features
-    ss << "a=x-ss-general.featureFlags:" << (uint32_t) platf::get_capabilities() << std::endl;
+    // Advertise the Sunshine platform capabilities and optional productivity protocol.
+    uint32_t feature_flags = (uint32_t) platf::get_capabilities();
+#ifdef _WIN32
+    feature_flags |= LI_FF_CLIPBOARD_V1;
+    if (video::last_encoder_probe_supports_combined_display) {
+      feature_flags |= LI_FF_COMBINED_DISPLAY_V1;
+    }
+#endif
+    ss << "a=x-ss-general.featureFlags:" << feature_flags << std::endl;
+#ifdef _WIN32
+    ss << "a=x-ss-display.width:" << GetSystemMetrics(SM_CXVIRTUALSCREEN) << std::endl;
+    ss << "a=x-ss-display.height:" << GetSystemMetrics(SM_CYVIRTUALSCREEN) << std::endl;
+#endif
 
     // Always request new control stream encryption if the client supports it
     uint32_t encryption_flags_supported = SS_ENC_CONTROL_V2 | SS_ENC_AUDIO;
@@ -1150,6 +1165,17 @@ namespace rtsp_stream {
       // Optionally cap the encode resolution below what the client requested: encoder latency
       // scales with pixel count, and the capture backend already scales to the encode resolution.
       config::cap_stream_resolution(config.monitor.width, config.monitor.height);
+#ifdef _WIN32
+      if (config.mlFeatureFlags & ML_FF_COMBINED_DISPLAY_V1) {
+        config.monitor.captureCombinedDisplay = true;
+        config.monitor.width = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+        config.monitor.height = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+        if (config.monitor.width <= 0 || config.monitor.height <= 0) {
+          respond(sock, session, &option, 400, "BAD REQUEST", req->sequenceNumber, {});
+          return;
+        }
+      }
+#endif
       config.monitor.framerate = (int) util::from_view(args.at("x-nv-video[0].maxFPS"sv));
       config.monitor.framerateX100 = (int) util::from_view(args.at("x-nv-video[0].clientRefreshRateX100"sv));
       // Validate framerateX100 against framerate. Some clients (e.g. Moonlight Android) send the

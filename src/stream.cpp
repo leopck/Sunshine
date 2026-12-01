@@ -28,6 +28,7 @@
 #include "logging.h"
 #include "network.h"
 #include "platform/common.h"
+#include "productivity_session.h"
 #include "process.h"
 #include "stream.h"
 #include "sync.h"
@@ -51,8 +52,9 @@ constexpr int IDX_SET_MOTION_EVENT = 13;  ///< Control-stream message index for 
 constexpr int IDX_SET_RGB_LED = 14;  ///< Control-stream message index for set rgb led.
 constexpr int IDX_SET_ADAPTIVE_TRIGGERS = 15;  ///< Control-stream message index for set adaptive triggers.
 constexpr int IDX_SET_PLAYER_LEDS = 16;  ///< Control-stream message index for set player indicator LEDs.
+constexpr int IDX_CLIPBOARD = 17;  ///< Control-stream message index for native clipboard data.
 
-static const std::array<short, 17> packetTypes = {
+static const std::array<short, 18> packetTypes = {
   0x0305,  // Start A
   0x0307,  // Start B
   0x0301,  // Invalidate reference frames
@@ -70,6 +72,7 @@ static const std::array<short, 17> packetTypes = {
   0x5502,  // Set RGB LED (Sunshine protocol extension)
   0x5503,  // Set Adaptive triggers (Sunshine protocol extension)
   0x5504,  // Set player indicator LEDs (Sunshine protocol extension)
+  0x5505,  // Clipboard (Sunshine productivity protocol extension)
 };
 
 namespace asio = boost::asio;
@@ -559,6 +562,7 @@ namespace stream {
       platf::feedback_queue_t feedback_queue;  ///< Queue of controller feedback awaiting control-channel delivery.
       safe::mail_raw_t::event_t<video::hdr_info_t> hdr_queue;  ///< Queue of HDR metadata awaiting control-channel delivery.
     } control;  ///< Runtime state for the encrypted GameStream control channel.
+    std::unique_ptr<ProductivityClipboard> clipboard;  ///< Optional per-session clipboard synchronization and worker state.
 
     std::uint32_t launch_session_id;  ///< RTSP launch-session ID associated with this stream.
     std::string client_cert;  ///< PEM certificate for the paired client owning the stream.
@@ -1184,6 +1188,21 @@ namespace stream {
     return 0;
   }
 
+  int send_clipboard_message(session_t *session, control_server_t *server, const std::string_view &plaintext) {
+    constexpr auto max_plaintext_size = ProductivityClipboard::MAX_ENVELOPED_FRAME_BYTES - 4;
+    if (!session->control.peer || plaintext.size() > max_plaintext_size) {
+      return -1;
+    }
+    std::array<std::uint8_t,
+               sizeof(control_encrypted_t) + crypto::cipher::round_to_pkcs7_padded(max_plaintext_size) + crypto::cipher::tag_size>
+      encrypted_payload;
+    auto payload = encode_control(session, plaintext, encrypted_payload);
+    if (payload.empty()) {
+      return -1;
+    }
+    return server->send(payload, session->control.peer);
+  }
+
   /**
    * @brief Run the broadcast control-channel worker thread.
    *
@@ -1329,6 +1348,14 @@ namespace stream {
       }
     });
 
+    server->map(packetTypes[IDX_CLIPBOARD], [server](session_t *session, const std::string_view &payload) {
+      if (session->clipboard) {
+        session->clipboard->handlePacket(payload, [server, session](const std::string_view &message) {
+          return send_clipboard_message(session, server, message);
+        });
+      }
+    });
+
     // This thread handles latency-sensitive control messages
     platf::set_thread_name("stream::controlBroadcast");
     platf::adjust_thread_priority(platf::thread_priority_e::critical);
@@ -1340,6 +1367,7 @@ namespace stream {
     auto broadcast_shutdown_event = mail::man->event<bool>(mail::broadcast_shutdown);
     while (!shutdown_event->peek() && !broadcast_shutdown_event->peek()) {
       bool has_session_awaiting_peer = false;
+      bool clipboard_has_pending_output = false;
 
       {
         auto lg = server->_sessions.lock();
@@ -1395,6 +1423,13 @@ namespace stream {
 
               send_hdr_mode(session, std::move(hdr_info));
             }
+
+            if (session->clipboard) {
+              session->clipboard->pump([server, session](const std::string_view &message) {
+                return send_clipboard_message(session, server, message);
+              });
+              clipboard_has_pending_output |= session->clipboard->hasPendingOutput();
+            }
           }
 
           ++pos;
@@ -1407,7 +1442,7 @@ namespace stream {
         break;
       }
 
-      server->iterate(150ms);
+      server->iterate(clipboard_has_pending_output ? 1ms : 150ms);
     }
 
     // Let all remaining connections know the server is shutting down
@@ -2286,6 +2321,12 @@ namespace stream {
       }
 
       session.shutdown_event->raise(true);
+
+      // Stop accepting new clipboard work without joining the Windows worker on
+      // the latency-sensitive control thread. Destruction happens in join().
+      if (session.clipboard) {
+        session.clipboard->stop();
+      }
     }
 
     /**
@@ -2312,6 +2353,10 @@ namespace stream {
       session.audioThread.join();
       BOOST_LOG(debug) << "Waiting for control to end..."sv;
       session.controlEnd.view();
+
+      // Clipboard files, the Windows clipboard monitor, and outgoing descriptors
+      // are released after the control writer has stopped.
+      session.clipboard.reset();
       // Reset input on session stop to avoid stuck repeated keys
       BOOST_LOG(debug) << "Resetting Input..."sv;
       input::reset(session.input);
@@ -2351,6 +2396,15 @@ namespace stream {
       }
 
       session.control.expected_peer_address = addr_string;
+
+#ifdef _WIN32
+      if ((config.mlFeatureFlags & ML_FF_CLIPBOARD_V1) &&
+          config.controlProtocolType == 13 &&
+          (config.encryptionFlagsEnabled & SS_ENC_CONTROL_V2)) {
+        session.clipboard = std::make_unique<ProductivityClipboard>();
+        session.clipboard->start();
+      }
+#endif
       BOOST_LOG(debug) << "Expecting incoming session connections from "sv << addr_string;
 
       // Insert this session into the session list

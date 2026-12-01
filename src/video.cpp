@@ -26,6 +26,7 @@ extern "C" {
 }
 
 // local includes
+#include "compat/moonlight.h"
 #include "cbs.h"
 #include "config.h"
 #include "display_device.h"
@@ -1653,6 +1654,7 @@ namespace video {
   std::array<bool, 3> last_encoder_probe_supported_yuv444_for_codec = {};  ///< YUV444 support discovered for each probed codec.
   std::array<bool, 3> last_encoder_probe_supported_dynamic_range_for_codec = {};  ///< 10-bit 4:2:0 support discovered for each probed codec.
   std::array<bool, 3> last_encoder_probe_supported_dynamic_range_yuv444_for_codec = {};  ///< 10-bit YUV444 support discovered for each probed codec.
+  bool last_encoder_probe_supports_combined_display = false;
 
   /**
    * @brief Check whether an encoder passed validation for a requested video format.
@@ -1703,7 +1705,7 @@ namespace video {
     // We try this twice, in case we still get an error on reinitialization
     for (int x = 0; x < 2; ++x) {
       disp.reset();
-      disp = platf::display(type, display_name, config);
+      disp = platf::display(type, config.captureCombinedDisplay ? MOONLIGHT_COMBINED_DISPLAY_NAME : display_name, config);
       if (disp) {
         break;
       }
@@ -1811,7 +1813,9 @@ namespace video {
     int display_p = -1;
     refresh_displays(encoder.platform_formats->dev_type, display_names, display_p);
     capture_display_switches().poll(switch_display_event).apply(display_p, display_names.size(), applied_display_generation);
-    auto disp = platf::display(encoder.platform_formats->dev_type, display_names[display_p], capture_ctxs.front().config);
+    auto disp = platf::display(encoder.platform_formats->dev_type,
+                               capture_ctxs.front().config.captureCombinedDisplay ? MOONLIGHT_COMBINED_DISPLAY_NAME : display_names[display_p],
+                               capture_ctxs.front().config);
     if (!disp) {
       return;
     }
@@ -3846,6 +3850,9 @@ namespace video {
         }
       }
     }
+
+    last_encoder_probe_supports_combined_display = chosen_encoder && chosen_encoder->platform_formats &&
+                                                  chosen_encoder->platform_formats->dev_type == platf::mem_type_e::dxgi;
 
     if (!chosen_encoder && !codec_encoders[format_mpeg2] && !codec_encoders[format_h263p]) {
       const auto output_name {display_device::map_output_name(config::video.output_name)};
