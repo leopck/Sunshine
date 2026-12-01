@@ -26,7 +26,7 @@ extern "C" {
 }
 
 // local includes
-#include "compat/moonlight.h"
+#include "compat/moonlight_display.h"
 #include "cbs.h"
 #include "config.h"
 #include "display_device.h"

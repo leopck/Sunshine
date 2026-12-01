@@ -3,6 +3,7 @@
  * @brief Import Moonlight's internal C declarations with C++ atomic support.
  */
 #pragma once
+#include "moonlight_display.h"
 
 // standard includes
 // C++23's compatibility header defines atomic types using C++ templates. Load it before the C linkage block.
@@ -27,4 +28,3 @@ extern "C" {
   #define ML_FF_COMBINED_DISPLAY_V1 0x08
 #endif
 
-inline constexpr const char *MOONLIGHT_COMBINED_DISPLAY_NAME = "*/*moonlight-combined*";
