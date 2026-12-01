@@ -155,6 +155,17 @@ void logClipboardSequence(const char *location) {
             << ", last-error=" << error << '\n';
 }
 
+bool logClipboardOpen(const char *location) {
+  const bool opened = OpenClipboard(nullptr) != 0;
+  const auto error = opened ? ERROR_SUCCESS : GetLastError();
+  std::cerr << location << ": OpenClipboard="
+            << (opened ? "success" : "failed") << ", last-error=" << error << '\n';
+  if (opened) {
+    CloseClipboard();
+  }
+  return opened;
+}
+
 void syncDesktop() {
   HDESK desktop = OpenInputDesktop(DF_ALLOWOTHERACCOUNTHOOK, FALSE, GENERIC_ALL);
   if (!desktop) {
@@ -169,11 +180,18 @@ void syncDesktop() {
     throw std::system_error(static_cast<int>(error), std::system_category(), "SetThreadDesktop");
   }
   logClipboardSequence("After desktop synchronization");
+  const bool clipboardAvailable = logClipboardOpen("After desktop synchronization");
   CloseDesktop(desktop);
+  if (!clipboardAvailable) {
+    throw std::runtime_error("OpenClipboard failed after desktop synchronization");
+  }
 }
 
 bool attach(Manager &manager, Outbox &outbox) {
   logClipboardSequence("Before desktop synchronization");
+  if (!logClipboardOpen("Before desktop synchronization")) {
+    return false;
+  }
   return manager.start([&outbox](std::uint32_t format, std::uint64_t total, int fd) {
     outbox.capture(format, total, fd);
   }, syncDesktop, [](const char *stage, std::uint32_t nativeError) {
