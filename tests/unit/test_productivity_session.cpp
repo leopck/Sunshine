@@ -2,8 +2,11 @@
  * @file tests/unit/test_productivity_session.cpp
  * @brief Round-trip and validation tests for the native clipboard protocol.
  */
-#include <gtest/gtest.h>
 
+// test includes
+#include "../tests_common.h"
+
+// standard includes
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
@@ -15,10 +18,13 @@
 
 #ifdef _WIN32
   #include <io.h>
+#else
+  #include <unistd.h>
 #endif
 
-#include "src/productivity/clipboard.h"
-#include "src/productivity_session.h"
+// local includes
+#include <src/productivity/clipboard.h>
+#include <src/productivity_session.h>
 
 int descriptorForFile(FILE *file) {
 #ifdef _WIN32

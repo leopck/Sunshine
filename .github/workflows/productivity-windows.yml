@@ -1,0 +1,20 @@
+---
+name: Productivity Windows
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Sunshine Windows
+    uses: ./.github/workflows/ci-windows.yml
+    with:
+      azure_signing_account: ''
+      azure_signing_cert_profile: ''
+      azure_signing_endpoint: ''
+      publish_release: 'false'
+      release_commit: ${{ github.sha }}
+      release_version: '0.1.0'
