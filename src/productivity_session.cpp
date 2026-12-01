@@ -491,7 +491,7 @@ namespace stream {
     if (!impl->manager->start([this](std::uint32_t format, std::uint64_t total, int fd) {
           impl->enqueue(format, total, fd);
         }, []() {
-          syncThreadDesktop();
+          platf::syncThreadDesktop();
         })) {
       BOOST_LOG(error) << "Failed to start the Windows clipboard monitor"sv;
       impl->manager.reset();

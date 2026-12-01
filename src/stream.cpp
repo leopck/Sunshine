@@ -2398,9 +2398,9 @@ namespace stream {
       session.control.expected_peer_address = addr_string;
 
 #ifdef _WIN32
-      if ((config.mlFeatureFlags & ML_FF_CLIPBOARD_V1) &&
-          config.controlProtocolType == 13 &&
-          (config.encryptionFlagsEnabled & SS_ENC_CONTROL_V2)) {
+      if ((session.config.mlFeatureFlags & ML_FF_CLIPBOARD_V1) &&
+          session.config.controlProtocolType == 13 &&
+          (session.config.encryptionFlagsEnabled & SS_ENC_CONTROL_V2)) {
         session.clipboard = std::make_unique<ProductivityClipboard>();
         session.clipboard->start();
       }
