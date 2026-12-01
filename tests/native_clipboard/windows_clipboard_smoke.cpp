@@ -166,7 +166,10 @@ void syncDesktop() {
 bool attach(Manager &manager, Outbox &outbox) {
   return manager.start([&outbox](std::uint32_t format, std::uint64_t total, int fd) {
     outbox.capture(format, total, fd);
-  }, syncDesktop);
+  }, syncDesktop, [](const char *stage, std::uint32_t nativeError) {
+    std::cerr << "Clipboard startup failed at " << stage
+              << " (native error " << nativeError << ")\n";
+  });
 }
 
 class ClipboardGuard {

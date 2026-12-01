@@ -492,6 +492,9 @@ namespace stream {
           impl->enqueue(format, total, fd);
         }, []() {
           platf::syncThreadDesktop();
+        }, [](const char *stage, std::uint32_t nativeError) {
+          BOOST_LOG(error) << "Windows clipboard startup failed at "sv << stage
+                           << "; native error "sv << nativeError;
         })) {
       BOOST_LOG(error) << "Failed to start the Windows clipboard monitor"sv;
       impl->manager.reset();

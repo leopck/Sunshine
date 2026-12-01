@@ -1591,7 +1591,8 @@ struct Manager::Impl {
     int fd;
   };
 
-  bool start(SendCallback callback, DesktopSyncCallback sync) {
+  bool start(SendCallback callback, DesktopSyncCallback sync,
+             StartDiagnosticCallback diagnostic) {
     std::lock_guard<std::mutex> lifecycleLock(lifecycleMutex);
     {
       std::lock_guard<std::mutex> lock(stateMutex);
@@ -1607,6 +1608,7 @@ struct Manager::Impl {
     }
     send = std::move(callback);
     desktopSync = std::move(sync);
+    diagnostics = std::move(diagnostic);
     localPending = false;
     openRetryUsed = false;
     suppressedSequence = 0;
@@ -1615,8 +1617,10 @@ struct Manager::Impl {
     try {
       worker = std::thread([this] { threadMain(); });
     } catch (...) {
+      reportStartFailure("thread-create", 0);
       send = {};
       desktopSync = {};
+      diagnostics = {};
       return false;
     }
     std::unique_lock<std::mutex> initLock(initMutex);
@@ -1627,6 +1631,7 @@ struct Manager::Impl {
       worker.join();
       send = {};
       desktopSync = {};
+      diagnostics = {};
       return false;
     }
     {
@@ -1677,6 +1682,7 @@ struct Manager::Impl {
       workerThreadId = 0;
     }
     send = {};
+    diagnostics = {};
   }
 
   bool applyRemote(std::uint32_t formatId, std::uint64_t totalBytes,
@@ -1980,6 +1986,18 @@ struct Manager::Impl {
     }
   }
 
+  void reportStartFailure(const char *stage,
+                          std::uint32_t nativeError) noexcept {
+    if (!diagnostics) {
+      return;
+    }
+    try {
+      diagnostics(stage, nativeError);
+    } catch (...) {
+      // Observability must not change startup or cleanup behavior.
+    }
+  }
+
   void threadMain() {
     workerThreadId = GetCurrentThreadId();
     bool oleInitialized = false;
@@ -1991,13 +2009,17 @@ struct Manager::Impl {
         desktopSync();
       }
     } catch (...) {
+      reportStartFailure("desktop-synchronization", 0);
       signalInit(false);
       return;
     }
-    if (SUCCEEDED(OleInitialize(nullptr))) {
+    const HRESULT oleResult = OleInitialize(nullptr);
+    if (SUCCEEDED(oleResult)) {
       oleInitialized = true;
     }
     if (!oleInitialized) {
+      reportStartFailure("ole-initialize",
+                         static_cast<std::uint32_t>(oleResult));
       signalInit(false);
       return;
     }
@@ -2012,6 +2034,7 @@ struct Manager::Impl {
       classRegistered = true;
     }
     if (!classRegistered) {
+      reportStartFailure("register-window-class", GetLastError());
       OleUninitialize();
       signalInit(false);
       return;
@@ -2019,6 +2042,7 @@ struct Manager::Impl {
     hwnd = CreateWindowExW(0, className, L"", 0, 0, 0, 0, 0,
                            HWND_MESSAGE, nullptr, windowClass.hInstance, this);
     if (!hwnd) {
+      reportStartFailure("create-window", GetLastError());
       UnregisterClassW(className, windowClass.hInstance);
       OleUninitialize();
       signalInit(false);
@@ -2033,6 +2057,7 @@ struct Manager::Impl {
                    {RegisterClipboardFormatW(L"JFIF"), kJfifKind}}};
     for (const FormatMap &map : formatMaps) {
       if (map.clipboardFormat == 0) {
+        reportStartFailure("register-clipboard-format", GetLastError());
         DestroyWindow(hwnd);
         hwnd = nullptr;
         UnregisterClassW(className, windowClass.hInstance);
@@ -2043,6 +2068,7 @@ struct Manager::Impl {
     }
     preferredDropEffect = RegisterClipboardFormatW(L"Preferred DropEffect");
     if (!AddClipboardFormatListener(hwnd)) {
+      reportStartFailure("add-clipboard-format-listener", GetLastError());
       DestroyWindow(hwnd);
       hwnd = nullptr;
       UnregisterClassW(className, windowClass.hInstance);
@@ -2053,6 +2079,7 @@ struct Manager::Impl {
     listenerAdded = true;
     observedSequence = GetClipboardSequenceNumber();
     if (observedSequence == 0) {
+      reportStartFailure("clipboard-sequence", GetLastError());
       RemoveClipboardFormatListener(hwnd);
       DestroyWindow(hwnd);
       hwnd = nullptr;
@@ -2088,6 +2115,7 @@ struct Manager::Impl {
 
   DesktopSyncCallback desktopSync;
   SendCallback send;
+  StartDiagnosticCallback diagnostics;
   std::thread worker;
   std::mutex lifecycleMutex;
   mutable std::mutex stateMutex;
@@ -2120,8 +2148,10 @@ Manager::~Manager() {
   }
 }
 
-bool Manager::start(SendCallback send, DesktopSyncCallback desktopSync) {
-  return impl_->start(std::move(send), std::move(desktopSync));
+bool Manager::start(SendCallback send, DesktopSyncCallback desktopSync,
+                    StartDiagnosticCallback diagnostic) {
+  return impl_->start(std::move(send), std::move(desktopSync),
+                      std::move(diagnostic));
 }
 void Manager::stop() noexcept { impl_->stop(); }
 bool Manager::running() const noexcept {

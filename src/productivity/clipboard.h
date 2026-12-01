@@ -20,6 +20,12 @@ using SendCallback =
 // Run on the clipboard worker before it creates its window or uses OLE.
 using DesktopSyncCallback = std::function<void()>;
 
+// Optional startup error reporting on the clipboard worker. stage is a static
+// label. nativeError is a Win32 error or HRESULT; zero means no OS code.
+// Reporting is best effort, and callback exceptions are ignored.
+using StartDiagnosticCallback =
+    std::function<void(const char *stage, std::uint32_t nativeError)>;
+
 class Manager {
 public:
   Manager();
@@ -32,7 +38,8 @@ public:
 
   // Starts with a silent baseline. The clipboard content present at start is
   // not sent. Only later clipboard revisions are captured.
-  bool start(SendCallback send, DesktopSyncCallback desktopSync = {});
+  bool start(SendCallback send, DesktopSyncCallback desktopSync = {},
+             StartDiagnosticCallback diagnostic = {});
 
   // Stops capture, closes queued input fds, and finishes an active callback.
   // This is a joining call unless it is invoked on the clipboard worker itself.

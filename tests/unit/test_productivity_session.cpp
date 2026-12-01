@@ -102,7 +102,8 @@ namespace productivity::clipboard {
     fake_managers.erase(this);
   }
 
-  bool Manager::start(SendCallback send, DesktopSyncCallback) {
+  bool Manager::start(SendCallback send, DesktopSyncCallback,
+                      StartDiagnosticCallback) {
     fake_managers[this].send = std::move(send);
     last_started_manager = this;
     return true;

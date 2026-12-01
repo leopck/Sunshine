@@ -15,6 +15,10 @@ bool started = clipboard.start(
     [] {
       // Optional. For example, attach this thread to the input desktop.
       syncThreadDesktop();
+    },
+    [](const char *stage, std::uint32_t nativeError) {
+      // Optional. Report startup failure without Qt or Sunshine types.
+      fprintf(stderr, "Clipboard startup %s: %x\n", stage, nativeError);
     });
 
 // The transport callback transfers the fd here, without closing it.
@@ -22,6 +26,11 @@ bool queued = clipboard.applyRemote(formatId, totalBytes, fd);
 
 clipboard.stop();
 ```
+
+The optional third callback reports startup failure on the worker before
+`start()` returns. `stage` is a static label and `nativeError` is a Win32
+error or HRESULT, or zero if no OS code is available. The core catches callback
+exceptions, so reporting cannot change startup or cleanup behavior.
 
 A `SendCallback` invocation owns `fd` on every path. `applyRemote` also takes
 ownership on every path. Its `false` result means the manager already closed
