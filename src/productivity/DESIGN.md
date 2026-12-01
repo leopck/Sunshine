@@ -145,8 +145,9 @@ runs there before OLE and window creation. The integration can throw from that
 void callback to make `start()` fail.
 
 The caller must provide a desktop in a window station where it has
-`WINSTA_ACCESSCLIPBOARD` access. Without that access,
-`GetClipboardSequenceNumber()` returns zero and `start()` fails.
+`WINSTA_ACCESSCLIPBOARD` access. A zero clipboard sequence is not itself a
+failure; `OpenClipboard()` checks the real opening precondition.
+`GetLastError()` has no documented contract for sequence-number calls.
 
 All messages forwarded to `DefWindowProcW` retain their original `WPARAM`
 and `LPARAM`. Creation and non-client messages use these parameters; replacing

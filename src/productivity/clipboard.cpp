@@ -1890,7 +1890,7 @@ struct Manager::Impl {
       return false;
     }
     const DWORD sequence = GetClipboardSequenceNumber();
-    return sequence != 0 && sequence == observedSequence;
+    return sequence == observedSequence;
   }
 
   void drainRemote() {
@@ -2077,17 +2077,21 @@ struct Manager::Impl {
       return;
     }
     listenerAdded = true;
-    observedSequence = GetClipboardSequenceNumber();
-    if (observedSequence == 0) {
-      reportStartFailure("clipboard-sequence", GetLastError());
-      RemoveClipboardFormatListener(hwnd);
-      DestroyWindow(hwnd);
-      hwnd = nullptr;
-      UnregisterClassW(className, windowClass.hInstance);
-      OleUninitialize();
-      signalInit(false);
-      return;
+    {
+      ScopedClipboard access;
+      if (!access.open(hwnd)) {
+        const DWORD error = GetLastError();
+        RemoveClipboardFormatListener(hwnd);
+        DestroyWindow(hwnd);
+        hwnd = nullptr;
+        UnregisterClassW(className, windowClass.hInstance);
+        OleUninitialize();
+        reportStartFailure("open-clipboard", error);
+        signalInit(false);
+        return;
+      }
     }
+    observedSequence = GetClipboardSequenceNumber();
     signalInit(true);
 
     MSG message{};
