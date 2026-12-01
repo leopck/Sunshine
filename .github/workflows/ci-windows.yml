@@ -323,7 +323,7 @@ jobs:
           signing-account-name: ${{ inputs.azure_signing_account }}
 
       - name: Package Windows
-        if: !inputs.native_smoke_only
+        if: ${{ !inputs.native_smoke_only }}
         shell: msys2 {0}
         env:
           SIGNED_EXECUTABLES: ${{ steps.sign-executables.outcome == 'success' }}
@@ -372,7 +372,7 @@ jobs:
         run: cat ./build/cpack_artifacts/_CPack_Packages/win64/WIX/wix.log || true
 
       - name: Initialize tray icon
-        if: !inputs.native_smoke_only
+        if: ${{ !inputs.native_smoke_only }}
         working-directory: build/tests
         env:
           SUNSHINE_CONFIGURE_TRAY_ICONS: '1'
@@ -382,7 +382,7 @@ jobs:
           --gtest_filter=SystemTrayTest.InitializesTrayForWorkflowConfiguration
 
       - name: Configure Windows tray screenshots
-        if: !inputs.native_smoke_only
+        if: ${{ !inputs.native_smoke_only }}
         uses: LizardByte/tray/.github/actions/configure-windows-tray-screenshots@master
 
       - name: Run tests
