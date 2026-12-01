@@ -374,7 +374,18 @@ jobs:
         id: test
         shell: msys2 {0}
         working-directory: build/tests
-        run: ./test_sunshine.exe --gtest_color=yes --gtest_output=xml:test_results.xml
+        run: |
+          suite_result=0
+          ./test_sunshine.exe --gtest_color=yes --gtest_output=xml:test_results.xml || suite_result=$?
+          env SUNSHINE_NATIVE_WINDOWS_CLIPBOARD_TEST=1 \
+            ./test_sunshine_native_clipboard.exe \
+            --gtest_color=yes \
+            --gtest_output=xml:native_clipboard_results.xml
+          native_result=$?
+          if [[ "$native_result" -ne 0 ]]; then
+            exit "$native_result"
+          fi
+          exit "$suite_result"
 
       - name: Upload system tray screenshots
         if: >-
@@ -415,6 +426,7 @@ jobs:
           path: |
             build/coverage.xml
             build/tests/test_results.xml
+            build/tests/native_clipboard_results.xml
           if-no-files-found: error
 
       - name: Package Windows Debug Info

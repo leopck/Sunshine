@@ -1,0 +1,562 @@
+#if defined(_WIN32)
+#include "productivity/clipboard.h"
+
+#include <gtest/gtest.h>
+
+#include <windows.h>
+#include <shellapi.h>
+#include <fcntl.h>
+#include <io.h>
+#include <sys/stat.h>
+
+#include <algorithm>
+#include <cerrno>
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <map>
+#include <mutex>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <system_error>
+#include <thread>
+#include <utility>
+#include <vector>
+
+namespace {
+using productivity::clipboard::Manager;
+using Bytes = std::vector<std::uint8_t>;
+
+struct Descriptor {
+  int fd {-1};
+  ~Descriptor() {
+    if (fd >= 0) {
+      _close(fd);
+    }
+  }
+
+  Descriptor() = default;
+  explicit Descriptor(int owned): fd {owned} {}
+  Descriptor(const Descriptor &) = delete;
+  Descriptor &operator=(const Descriptor &) = delete;
+
+  Descriptor(Descriptor &&other) noexcept : fd {std::exchange(other.fd, -1)} {}
+  Descriptor &operator=(Descriptor &&other) noexcept {
+    if (this != &other) {
+      if (fd >= 0) {
+        _close(fd);
+      }
+      fd = std::exchange(other.fd, -1);
+    }
+    return *this;
+  }
+
+  int release() {
+    return std::exchange(fd, -1);
+  }
+};
+
+struct Packet {
+  std::uint32_t format {};
+  std::uint64_t total {};
+  Bytes bytes;
+};
+
+class Outbox {
+public:
+  void capture(std::uint32_t format, std::uint64_t total, int fd) {
+    Descriptor owned {fd};
+    std::lock_guard lock {mutex};
+    packet.reset();
+    error.clear();
+    try {
+      if (total > 1024 * 1024) {
+        throw std::runtime_error("unexpectedly large fixture");
+      }
+      if (_lseeki64(fd, 0, SEEK_SET) != 0) {
+        throw std::runtime_error("invalid capture position");
+      }
+      Packet result {format, total, {}};
+      result.bytes.resize(static_cast<std::size_t>(total));
+      std::size_t offset = 0;
+      while (offset < result.bytes.size()) {
+        const auto remaining = result.bytes.size() - offset;
+        const auto count = static_cast<unsigned int>(std::min<std::size_t>(4096, remaining));
+        const int got = _read(fd, result.bytes.data() + offset, count);
+        if (got <= 0) {
+          throw std::runtime_error("short clipboard capture read");
+        }
+        offset += static_cast<std::size_t>(got);
+      }
+      packet = std::move(result);
+    } catch (const std::exception &exception) {
+      error = exception.what();
+    }
+    ready = true;
+    condition.notify_one();
+  }
+
+  std::optional<Packet> take() {
+    std::unique_lock lock {mutex};
+    if (!condition.wait_for(lock, std::chrono::seconds(10), [this] { return ready; })) {
+      throw std::runtime_error("native clipboard capture timed out");
+    }
+    ready = false;
+    if (!error.empty()) {
+      throw std::runtime_error(error);
+    }
+    return std::move(packet);
+  }
+
+  bool available() {
+    std::lock_guard lock {mutex};
+    return ready;
+  }
+
+private:
+  std::mutex mutex;
+  std::condition_variable condition;
+  bool ready {false};
+  std::optional<Packet> packet;
+  std::string error;
+};
+
+class Workspace {
+public:
+  Workspace() {
+    static std::uint32_t serial = 0;
+    const auto name = "sunshine-clipboard-" + std::to_string(GetCurrentProcessId()) +
+                      '-' + std::to_string(GetTickCount64()) + '-' + std::to_string(++serial);
+    root = std::filesystem::temp_directory_path() / name;
+    std::filesystem::create_directories(root);
+  }
+
+  ~Workspace() {
+    std::error_code ignored;
+    std::filesystem::remove_all(root, ignored);
+  }
+
+  std::filesystem::path root;
+};
+
+void syncDesktop() {
+  HDESK desktop = OpenInputDesktop(DF_ALLOWOTHERACCOUNTHOOK, FALSE, GENERIC_ALL);
+  if (!desktop) {
+    throw std::runtime_error("OpenInputDesktop failed");
+  }
+  if (!SetThreadDesktop(desktop)) {
+    const auto error = GetLastError();
+    CloseDesktop(desktop);
+    throw std::system_error(static_cast<int>(error), std::system_category(), "SetThreadDesktop");
+  }
+  CloseDesktop(desktop);
+}
+
+bool attach(Manager &manager, Outbox &outbox) {
+  return manager.start([&outbox](std::uint32_t format, std::uint64_t total, int fd) {
+    outbox.capture(format, total, fd);
+  }, syncDesktop);
+}
+
+class ClipboardGuard {
+public:
+  ClipboardGuard() {
+    open = OpenClipboard(nullptr) != 0;
+  }
+
+  ~ClipboardGuard() {
+    if (open) {
+      CloseClipboard();
+    }
+  }
+
+  bool open {false};
+};
+
+bool setBytes(UINT format, const Bytes &bytes) {
+  HGLOBAL memory = GlobalAlloc(GMEM_MOVEABLE, bytes.size());
+  if (!memory) {
+    return false;
+  }
+  if (void *destination = GlobalLock(memory)) {
+    std::memcpy(destination, bytes.data(), bytes.size());
+    GlobalUnlock(memory);
+  } else {
+    GlobalFree(memory);
+    return false;
+  }
+  if (!SetClipboardData(format, memory)) {
+    GlobalFree(memory);
+    return false;
+  }
+  return true;
+}
+
+std::optional<Bytes> getBytes(UINT requested) {
+  ClipboardGuard clipboard;
+  if (!clipboard.open) {
+    return std::nullopt;
+  }
+  HGLOBAL memory = GetClipboardData(requested);
+  if (!memory) {
+    return std::nullopt;
+  }
+  void *source = GlobalLock(memory);
+  if (!source) {
+    return std::nullopt;
+  }
+  Bytes result(static_cast<std::size_t>(GlobalSize(memory)));
+  std::memcpy(result.data(), source, result.size());
+  GlobalUnlock(memory);
+  return result;
+}
+
+Bytes wideBytes(std::wstring_view text) {
+  Bytes result((text.size() + 1) * sizeof(wchar_t), 0);
+  std::memcpy(result.data(), text.data(), text.size() * sizeof(wchar_t));
+  return result;
+}
+
+void append32(Bytes &bytes, std::uint32_t value) {
+  for (int shift = 0; shift < 32; shift += 8) {
+    bytes.push_back(static_cast<std::uint8_t>(value >> shift));
+  }
+}
+
+template<typename Value>
+Value readLittle(const Bytes &bytes, std::size_t offset) {
+  Value value {};
+  std::memcpy(&value, bytes.data() + offset, sizeof(value));
+  return value;
+}
+
+std::uint16_t read16(const Bytes &bytes, std::size_t offset) {
+  return static_cast<std::uint16_t>(bytes[offset]) |
+         static_cast<std::uint16_t>(bytes[offset + 1] << 8);
+}
+
+std::map<std::uint32_t, Bytes> decodeSnapshot(const Bytes &bytes) {
+  if (bytes.size() < 32 || std::memcmp(bytes.data(), "PCBB", 4) != 0 ||
+      read16(bytes, 4) != 1 || read16(bytes, 6) != 1 ||
+      readLittle<std::uint32_t>(bytes, 8) != 32 ||
+      readLittle<std::uint64_t>(bytes, 16) != bytes.size() ||
+      readLittle<std::uint64_t>(bytes, 24) != 0) {
+    throw std::runtime_error("invalid snapshot header");
+  }
+  const auto count = readLittle<std::uint32_t>(bytes, 12);
+  std::map<std::uint32_t, Bytes> entries;
+  std::size_t offset = 32;
+  for (std::uint32_t index = 0; index < count; ++index) {
+    if (offset + 16 > bytes.size()) {
+      throw std::runtime_error("truncated representation header");
+    }
+    const auto kind = readLittle<std::uint32_t>(bytes, offset);
+    if (readLittle<std::uint32_t>(bytes, offset + 4) != 0) {
+      throw std::runtime_error("nonzero representation flags");
+    }
+    const auto size = readLittle<std::uint64_t>(bytes, offset + 8);
+    offset += 16;
+    if (size > bytes.size() - offset || !entries.emplace(kind, Bytes(bytes.begin() + offset, bytes.begin() + offset + size)).second) {
+      throw std::runtime_error("invalid representation length or duplicate kind");
+    }
+    offset += static_cast<std::size_t>(size);
+  }
+  if (offset != bytes.size()) {
+    throw std::runtime_error("trailing snapshot data");
+  }
+  return entries;
+}
+
+Descriptor descriptorFor(const std::filesystem::path &path, const Bytes &bytes) {
+  Descriptor fd {_wopen(path.wstring().c_str(), _O_BINARY | _O_CREAT | _O_TRUNC | _O_RDWR, _S_IREAD | _S_IWRITE)};
+  if (fd.fd < 0) {
+    throw std::system_error(errno, std::generic_category(), "open test transfer descriptor");
+  }
+  std::size_t offset = 0;
+  while (offset < bytes.size()) {
+    const auto count = static_cast<unsigned int>(std::min<std::size_t>(4096, bytes.size() - offset));
+    const int put = _write(fd.fd, bytes.data() + offset, count);
+    if (put <= 0) {
+      throw std::runtime_error("short fixture write");
+    }
+    offset += static_cast<std::size_t>(put);
+  }
+  if (_lseeki64(fd.fd, 0, SEEK_SET) != 0) {
+    throw std::runtime_error("fixture seek failed");
+  }
+  return fd;
+}
+
+std::optional<std::vector<std::wstring>> selectedFiles() {
+  ClipboardGuard clipboard;
+  if (!clipboard.open) {
+    return std::nullopt;
+  }
+  auto *drop = static_cast<HDROP>(GetClipboardData(CF_HDROP));
+  if (!drop) {
+    return std::nullopt;
+  }
+  const UINT count = DragQueryFileW(drop, 0xFFFFFFFF, nullptr, 0);
+  std::vector<std::wstring> result;
+  for (UINT index = 0; index < count; ++index) {
+    const UINT chars = DragQueryFileW(drop, index, nullptr, 0);
+    std::wstring path(chars, L'\0');
+    DragQueryFileW(drop, index, path.data(), chars + 1);
+    result.push_back(std::move(path));
+  }
+  return result;
+}
+
+template<typename Predicate>
+bool waitUntil(Predicate &&predicate) {
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (std::chrono::steady_clock::now() < deadline) {
+    if (predicate()) {
+      return true;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
+  return false;
+}
+
+bool clearClipboard() {
+  ClipboardGuard clipboard;
+  return clipboard.open && EmptyClipboard() != 0;
+}
+
+Bytes readFile(const std::filesystem::path &path) {
+  std::ifstream input(path, std::ios::binary | std::ios::ate);
+  if (!input) {
+    throw std::runtime_error("failed to open a file fixture");
+  }
+  const auto size = input.tellg();
+  if (size < 0) {
+    throw std::runtime_error("invalid file fixture size");
+  }
+  Bytes bytes(static_cast<std::size_t>(size));
+  input.seekg(0);
+  input.read(reinterpret_cast<char *>(bytes.data()), size);
+  if (!input) {
+    throw std::runtime_error("failed to read a file fixture");
+  }
+  return bytes;
+}
+
+class NativeClipboardTest : public ::testing::Test {
+protected:
+  void SetUp() override {
+    const char *requested = std::getenv("SUNSHINE_NATIVE_WINDOWS_CLIPBOARD_TEST");
+    if (!requested || std::strcmp(requested, "1") != 0) {
+      GTEST_SKIP() << "Set SUNSHINE_NATIVE_WINDOWS_CLIPBOARD_TEST=1 only in an isolated Windows test session";
+    }
+  }
+};
+
+TEST_F(NativeClipboardTest, SilentlyStartsThenPreservesUnicodeInBothDirections) {
+  Manager source;
+  Outbox outbound;
+  ASSERT_TRUE(attach(source, outbound));
+  ASSERT_TRUE(source.running());
+  std::this_thread::sleep_for(std::chrono::milliseconds(150));
+  EXPECT_FALSE(outbound.available());
+
+  {
+    ClipboardGuard clipboard;
+    ASSERT_TRUE(clipboard.open);
+    ASSERT_TRUE(EmptyClipboard());
+    const auto expected = wideBytes(L"Normal Ctrl+C: \u03bb\u03c6\U0001F409");
+    ASSERT_TRUE(setBytes(CF_UNICODETEXT, expected));
+  }
+  const auto packet = outbound.take();
+  ASSERT_TRUE(packet.has_value());
+  ASSERT_EQ(packet->format, productivity::clipboard::kSnapshotFormatId);
+  source.stop();
+  ASSERT_TRUE(clearClipboard());
+
+  const auto entries = decodeSnapshot(packet->bytes);
+  ASSERT_EQ(entries.size(), 1u);
+  const auto expected = wideBytes(L"Normal Ctrl+C: \u03bb\u03c6\U0001F409");
+  ASSERT_EQ(entries.at(1), expected);
+
+  Manager receiver;
+  Outbox echo;
+  ASSERT_TRUE(attach(receiver, echo));
+  auto received = descriptorFor(std::filesystem::temp_directory_path() / L"sunshine-native-text-transfer.bin", packet->bytes);
+  ASSERT_TRUE(receiver.applyRemote(packet->format, packet->total, received.release()));
+  ASSERT_TRUE(waitUntil([] { return getBytes(CF_UNICODETEXT).has_value(); }));
+  ASSERT_EQ(getBytes(CF_UNICODETEXT), std::optional<Bytes> {expected});
+  source.stop();
+  receiver.stop();
+  EXPECT_FALSE(echo.available());
+}
+
+Bytes dibFixture() {
+  Bytes dib;
+  append32(dib, 40);
+  append32(dib, 2);
+  append32(dib, 2);
+  dib.insert(dib.end(), {1, 0, 32, 0, 0, 0, 0, 0});
+  append32(dib, 16);
+  append32(dib, 0);
+  append32(dib, 0);
+  append32(dib, 0);
+  append32(dib, 0);
+  dib.insert(dib.end(), {255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255});
+  return dib;
+}
+
+Bytes htmlFixture() {
+  const std::string document = "<html><body><!--StartFragment--><b>hi</b><!--EndFragment--></body></html>";
+  std::string header =
+      "Version:0.9\r\n"
+      "StartHTML:0000000000\r\n"
+      "EndHTML:0000000000\r\n"
+      "StartFragment:0000000000\r\n"
+      "EndFragment:0000000000\r\n";
+  auto setOffset = [&header](std::string_view label, std::size_t value) {
+    const auto text = std::to_string(value);
+    header.replace(header.find(label) + label.size(), 10,
+                   std::string(10 - text.size(), '0') + text);
+  };
+  setOffset("StartHTML:", header.size());
+  setOffset("EndHTML:", header.size() + document.size());
+  const std::string startMarker = "<!--StartFragment-->";
+  setOffset("StartFragment:", header.size() + document.find(startMarker) + startMarker.size());
+  setOffset("EndFragment:", header.size() + document.find("<!--EndFragment-->"));
+  Bytes bytes(header.begin(), header.end());
+  bytes.insert(bytes.end(), document.begin(), document.end());
+  return bytes;
+}
+
+TEST_F(NativeClipboardTest, RetainsAllSupportedRepresentationsTogether) {
+  const UINT html = RegisterClipboardFormatW(L"HTML Format");
+  const UINT rtf = RegisterClipboardFormatW(L"Rich Text Format");
+  const UINT png = RegisterClipboardFormatW(L"PNG");
+  const UINT jpeg = RegisterClipboardFormatW(L"JPEG");
+  const UINT jfif = RegisterClipboardFormatW(L"JFIF");
+  ASSERT_TRUE(html && rtf && png && jpeg && jfif);
+  const Bytes text = wideBytes(L"styled\U0001F409text");
+  const Bytes htmlBytes = htmlFixture();
+  const Bytes rtfBytes = {'{', '\\', 'r', 't', 'f', '1', ' ', '\\', 'b', ' ', 'h', 'i', '}'};
+  const auto dib = dibFixture();
+  const Bytes pngBytes = {137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13,
+                          73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 4, 0, 0, 0, 0, 31, 21, 196, 193};
+  const Bytes jpegBytes = {0xFF, 0xD8, 0xFF, 0xD9};
+  const Bytes jfifBytes = {0xFF, 0xD8, 0xFF, 0xE0, 0, 2, 0, 0xFF, 0xD9};
+
+  Manager source;
+  Outbox outbound;
+  ASSERT_TRUE(attach(source, outbound));
+  {
+    ClipboardGuard clipboard;
+    ASSERT_TRUE(clipboard.open);
+    ASSERT_TRUE(EmptyClipboard());
+    ASSERT_TRUE(setBytes(CF_UNICODETEXT, text));
+    ASSERT_TRUE(setBytes(html, htmlBytes));
+    ASSERT_TRUE(setBytes(rtf, rtfBytes));
+    ASSERT_TRUE(setBytes(CF_DIB, dib));
+    ASSERT_TRUE(setBytes(png, pngBytes));
+    ASSERT_TRUE(setBytes(jpeg, jpegBytes));
+    ASSERT_TRUE(setBytes(jfif, jfifBytes));
+  }
+  const auto packet = outbound.take();
+  ASSERT_TRUE(packet.has_value());
+  ASSERT_EQ(packet->format, productivity::clipboard::kSnapshotFormatId);
+  source.stop();
+  ASSERT_TRUE(clearClipboard());
+
+  const auto entries = decodeSnapshot(packet->bytes);
+  ASSERT_EQ(entries.size(), 7u);
+  const std::map<std::uint32_t, Bytes> expected {
+    {1, text}, {2, htmlBytes}, {3, rtfBytes}, {4, dib}, {5, pngBytes}, {6, jpegBytes}, {7, jfifBytes}};
+  for (const auto &[kind, bytes] : expected) {
+    EXPECT_EQ(entries.at(kind), bytes) << kind;
+  }
+
+  Manager receiver;
+  Outbox echo;
+  ASSERT_TRUE(attach(receiver, echo));
+  auto received = descriptorFor(std::filesystem::temp_directory_path() / L"sunshine-native-formats-transfer.bin", packet->bytes);
+  ASSERT_TRUE(receiver.applyRemote(packet->format, packet->total, received.release()));
+  ASSERT_TRUE(waitUntil([] { return getBytes(jfif).has_value(); }));
+  for (const auto &[kind, bytes] : expected) {
+    const UINT format = kind == 1 ? CF_UNICODETEXT : kind == 4 ? CF_DIB :
+                        kind == 5 ? png : kind == 6 ? jpeg : kind == 7 ? jfif :
+                        kind == 2 ? html : rtf;
+    EXPECT_EQ(getBytes(format), std::optional<Bytes> {bytes}) << kind;
+  }
+  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  receiver.stop();
+  EXPECT_FALSE(echo.available());
+}
+
+TEST_F(NativeClipboardTest, StagesExplorerDirectoryAndBinaryContents) {
+  Workspace workspace;
+  const auto sourceRoot = workspace.root / L"selected";
+  const auto sourceFile = sourceRoot / L"nested" / L"payload.bin";
+  std::filesystem::create_directories(sourceFile.parent_path());
+  const Bytes expected {0, 255, 1, 0, 42, 128, 65, 10};
+  {
+    std::ofstream output(sourceFile, std::ios::binary | std::ios::trunc);
+    ASSERT_TRUE(output.is_open());
+    output.write(reinterpret_cast<const char *>(expected.data()), expected.size());
+    ASSERT_TRUE(output.good());
+  }
+
+  DROPFILES header {};
+  header.pFiles = sizeof(header);
+  header.fWide = TRUE;
+  const auto prefix = sourceRoot.wstring() + std::wstring(2, L'\0');
+  Bytes drop(sizeof(header) + prefix.size() * sizeof(wchar_t));
+  std::memcpy(drop.data(), &header, sizeof(header));
+  std::memcpy(drop.data() + sizeof(header), prefix.data(), prefix.size() * sizeof(wchar_t));
+
+  Manager source;
+  Outbox outbound;
+  ASSERT_TRUE(attach(source, outbound));
+  {
+    ClipboardGuard clipboard;
+    ASSERT_TRUE(clipboard.open);
+    ASSERT_TRUE(EmptyClipboard());
+    ASSERT_TRUE(setBytes(CF_HDROP, drop));
+  }
+  const auto packet = outbound.take();
+  ASSERT_TRUE(packet.has_value());
+  ASSERT_EQ(packet->format, productivity::clipboard::kFileArchiveFormatId);
+  source.stop();
+  ASSERT_TRUE(clearClipboard());
+  std::filesystem::remove_all(sourceRoot);
+
+  Manager receiver;
+  Outbox echo;
+  ASSERT_TRUE(attach(receiver, echo));
+  auto received = descriptorFor(std::filesystem::temp_directory_path() / L"sunshine-native-files-transfer.bin", packet->bytes);
+  ASSERT_TRUE(receiver.applyRemote(packet->format, packet->total, received.release()));
+  ASSERT_TRUE(waitUntil([] { return selectedFiles().has_value(); }));
+
+  const auto paths = selectedFiles();
+  ASSERT_TRUE(paths.has_value());
+  ASSERT_EQ(paths->size(), 1u);
+  const std::filesystem::path staged = paths->front() / std::filesystem::path(L"nested");
+  const auto stagedFile = staged / sourceFile.filename();
+  EXPECT_NE(stagedFile, sourceFile);
+  EXPECT_TRUE(std::filesystem::is_regular_file(stagedFile));
+  EXPECT_EQ(readFile(stagedFile), expected);
+  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  receiver.stop();
+  EXPECT_FALSE(echo.available());
+}
+} // namespace
+
+int main(int argc, char **argv) {
+  testing::InitGoogleTest(&argc, argv);
+  return RUN_ALL_TESTS();
+}
+#endif

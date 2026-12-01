@@ -182,6 +182,8 @@ if(WIN32)
     # the real Windows desktop/clipboard worker into this protocol test target.
     list(REMOVE_ITEM SUNSHINE_SOURCES ${CMAKE_SOURCE_DIR}/src/productivity/clipboard.cpp)
 endif()
+    # Keep the real Win32 smoke fixture separate from the manager fake below.
+    list(REMOVE_ITEM TEST_SOURCES ${CMAKE_SOURCE_DIR}/tests/native_clipboard/windows_clipboard_smoke.cpp)
 
 add_executable(${PROJECT_NAME}
         ${TEST_SOURCES}
@@ -305,6 +307,17 @@ if (WIN32)
         )
     endif()
 endif ()
+
+if(WIN32)
+    # Exercise the real Win32 Clipboard manager without the protocol-test fake.
+    add_executable(test_sunshine_native_clipboard
+        native_clipboard/windows_clipboard_smoke.cpp
+        ${CMAKE_SOURCE_DIR}/src/productivity/clipboard.cpp)
+    target_include_directories(test_sunshine_native_clipboard BEFORE PRIVATE "${CMAKE_SOURCE_DIR}")
+    target_link_libraries(test_sunshine_native_clipboard PRIVATE gtest user32 ole32 shell32 bcrypt)
+    target_compile_definitions(test_sunshine_native_clipboard PRIVATE ${SUNSHINE_DEFINITIONS} ${TEST_DEFINITIONS})
+    target_compile_options(test_sunshine_native_clipboard PRIVATE ${SUNSHINE_COMPILE_OPTIONS})
+endif()
 
 # Exercise the same negotiation implementation used by the client transport.
 target_sources(${PROJECT_NAME} PRIVATE
