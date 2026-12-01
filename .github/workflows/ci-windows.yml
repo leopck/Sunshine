@@ -448,7 +448,7 @@ jobs:
           if-no-files-found: warn
 
       - name: Package Windows Debug Info
-        if: !inputs.native_smoke_only
+        if: ${{ !inputs.native_smoke_only }}
         shell: pwsh
         working-directory: build
         run: |
