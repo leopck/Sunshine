@@ -4,6 +4,7 @@
 #include <gtest/gtest.h>
 
 #include <windows.h>
+#include <shlobj.h>
 #include <shellapi.h>
 #include <fcntl.h>
 #include <io.h>
@@ -485,7 +486,7 @@ TEST_F(NativeClipboardTest, RetainsAllSupportedRepresentationsTogether) {
   ASSERT_TRUE(attach(receiver, echo));
   auto received = descriptorFor(std::filesystem::temp_directory_path() / L"sunshine-native-formats-transfer.bin", packet->bytes);
   ASSERT_TRUE(receiver.applyRemote(packet->format, packet->total, received.release()));
-  ASSERT_TRUE(waitUntil([] { return getBytes(jfif).has_value(); }));
+  ASSERT_TRUE(waitUntil([jfif] { return getBytes(jfif).has_value(); }));
   for (const auto &[kind, bytes] : expected) {
     const UINT format = kind == 1 ? CF_UNICODETEXT : kind == 4 ? CF_DIB :
                         kind == 5 ? png : kind == 6 ? jpeg : kind == 7 ? jfif :
