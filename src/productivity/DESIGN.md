@@ -221,6 +221,27 @@ The desktop callback is a start-time synchronization point, not an automatic
 desktop-change monitor. On a desktop migration, stop and recreate the manager
 with the callback supplied by the hosting application.
 
-The file uses Win32 and CNG. Link `user32`, `ole32`, and `bcrypt` with the normal
-Microsoft CRT. No OpenSSL, Qt, Sunshine, archive library, or image codec is
-needed.
+The file uses Win32 and CNG. Link `user32`, `ole32`, `shell32`, and `bcrypt`
+with the normal Microsoft CRT. No OpenSSL, Qt, Sunshine, archive library, or
+image codec is needed.
+
+## Verification
+
+The protocol tests use an isolated clipboard-manager fake. The real Win32
+implementation lives in a separate `test_sunshine_native_clipboard` executable
+to avoid linking both manager implementations into one test binary. Those
+smoke tests exercise actual clipboard operations and file staging, not fake
+callbacks.
+
+Run the executable only in an isolated, unlocked Windows test session, with
+explicit consent to modify and empty that session's clipboard:
+
+```sh
+SUNSHINE_NATIVE_WINDOWS_CLIPBOARD_TEST=1 ./test_sunshine_native_clipboard.exe
+```
+
+Without this opt-in, the tests skip before changing clipboard contents. They
+compare captured bytes, represented image/rich formats, and staged file data,
+and check that received content does not produce an outbound echo. They do not
+prove an encrypted live stream, GPU/display arrangement, application-specific
+clipboard behavior, or an end-to-end latency target.
