@@ -150,10 +150,13 @@ public:
 void syncDesktop() {
   HDESK desktop = OpenInputDesktop(DF_ALLOWOTHERACCOUNTHOOK, FALSE, GENERIC_ALL);
   if (!desktop) {
-    throw std::runtime_error("OpenInputDesktop failed");
+    const auto error = GetLastError();
+    std::cerr << "Desktop synchronization: OpenInputDesktop failed with Win32 error " << error << '\n';
+    throw std::system_error(static_cast<int>(error), std::system_category(), "OpenInputDesktop");
   }
   if (!SetThreadDesktop(desktop)) {
     const auto error = GetLastError();
+    std::cerr << "Desktop synchronization: SetThreadDesktop failed with Win32 error " << error << '\n';
     CloseDesktop(desktop);
     throw std::system_error(static_cast<int>(error), std::system_category(), "SetThreadDesktop");
   }

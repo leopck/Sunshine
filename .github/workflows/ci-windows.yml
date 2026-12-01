@@ -21,6 +21,11 @@ on:
         required: false
         type: string
         default: ''
+      # Build and run only the real Win32 clipboard fixture; never use this as a release gate.
+      native_smoke_only:
+        required: false
+        type: boolean
+        default: false
       publish_release:
         required: true
         type: string
@@ -224,7 +229,11 @@ jobs:
             -DSUNSHINE_PUBLISHER_WEBSITE="https://app.lizardbyte.dev" \
             -DSUNSHINE_PUBLISHER_ISSUE_URL="https://app.lizardbyte.dev/support"
           echo "::add-matcher::.github/matchers/gcc.json"
-          ninja -C build
+          if [[ "${{ inputs.native_smoke_only }}" == "true" ]]; then
+            ninja -C build test_sunshine_native_clipboard
+          else
+            ninja -C build
+          fi
           echo "::remove-matcher owner=gcc::"
 
       - name: Check Windows linkage
@@ -239,6 +248,9 @@ jobs:
             build/tools/sunshinesvc.exe
             build/tests/test_sunshine.exe
           )
+          if [[ "${{ inputs.native_smoke_only }}" == "true" ]]; then
+            binaries=(build/tests/test_sunshine_native_clipboard.exe)
+          fi
 
           unexpected_deps=""
           for binary in "${binaries[@]}"; do
@@ -311,6 +323,7 @@ jobs:
           signing-account-name: ${{ inputs.azure_signing_account }}
 
       - name: Package Windows
+        if: !inputs.native_smoke_only
         shell: msys2 {0}
         env:
           SIGNED_EXECUTABLES: ${{ steps.sign-executables.outcome == 'success' }}
@@ -359,6 +372,7 @@ jobs:
         run: cat ./build/cpack_artifacts/_CPack_Packages/win64/WIX/wix.log || true
 
       - name: Initialize tray icon
+        if: !inputs.native_smoke_only
         working-directory: build/tests
         env:
           SUNSHINE_CONFIGURE_TRAY_ICONS: '1'
@@ -368,6 +382,7 @@ jobs:
           --gtest_filter=SystemTrayTest.InitializesTrayForWorkflowConfiguration
 
       - name: Configure Windows tray screenshots
+        if: !inputs.native_smoke_only
         uses: LizardByte/tray/.github/actions/configure-windows-tray-screenshots@master
 
       - name: Run tests
@@ -376,7 +391,9 @@ jobs:
         working-directory: build/tests
         run: |
           suite_result=0
-          ./test_sunshine.exe --gtest_color=yes --gtest_output=xml:test_results.xml || suite_result=$?
+          if [[ "${{ inputs.native_smoke_only }}" == "false" ]]; then
+            ./test_sunshine.exe --gtest_color=yes --gtest_output=xml:test_results.xml || suite_result=$?
+          fi
           env SUNSHINE_NATIVE_WINDOWS_CLIPBOARD_TEST=1 \
             ./test_sunshine_native_clipboard.exe \
             --gtest_color=yes \
@@ -389,6 +406,7 @@ jobs:
 
       - name: Upload system tray screenshots
         if: >-
+          !inputs.native_smoke_only &&
           always() &&
           (steps.test.outcome == 'success' || steps.test.outcome == 'failure')
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
@@ -427,9 +445,10 @@ jobs:
             build/coverage.xml
             build/tests/test_results.xml
             build/tests/native_clipboard_results.xml
-          if-no-files-found: error
+          if-no-files-found: warn
 
       - name: Package Windows Debug Info
+        if: !inputs.native_smoke_only
         shell: pwsh
         working-directory: build
         run: |
@@ -446,6 +465,7 @@ jobs:
       - name: Upload Artifacts
         # Preserve packaged diagnostics without hiding a failed test outcome.
         if: >-
+          !inputs.native_smoke_only &&
           always() &&
           (steps.test.outcome == 'success' || steps.test.outcome == 'failure')
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2

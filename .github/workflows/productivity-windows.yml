@@ -3,6 +3,11 @@ name: Productivity Windows
 
 on:
   workflow_dispatch:
+    inputs:
+      native_smoke_only:
+        description: 'Build and run only the real Win32 clipboard fixture; no installer is produced'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -15,6 +20,7 @@ jobs:
       azure_signing_account: ''
       azure_signing_cert_profile: ''
       azure_signing_endpoint: ''
+      native_smoke_only: ${{ github.event.inputs.native_smoke_only == 'true' }}
       publish_release: 'false'
       release_commit: ${{ github.sha }}
       release_version: '0.1.0'
