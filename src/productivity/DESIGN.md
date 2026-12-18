@@ -94,7 +94,7 @@ Kinds are:
 
 | Kind | Windows representation | Wire data |
 |---:|---|---|
-| 1 | `CF_UNICODETEXT` | Exact UTF-16LE allocation bytes, including the final NUL |
+| 1 | `CF_UNICODETEXT` | UTF-16LE bytes up to and including the first NUL |
 | 2 | Registered `HTML Format` | Full original CF_HTML bytes, not just the fragment |
 | 3 | Registered `Rich Text Format` | Exact RTF bytes |
 | 4 | `CF_DIB` | Packed DIB bytes, with no BMP file header |
@@ -104,8 +104,11 @@ Kinds are:
 
 A snapshot has one through seven unique kinds. Both JPEG names can coexist.
 Capture clones every supported representation that is present. It does not
-drop images or rich text when text is also present. Failure to clone one
-available representation discards the whole local snapshot.
+drop images or rich text when text is also present. If one secondary
+representation fails to clone or exceeds 64 MiB, it is skipped while valid
+representations still transfer. If combined snapshot size exceeds 64 MiB and a
+compressed image (PNG/JPEG/JFIF) is present, uncompressed `CF_DIB` is dropped
+first so the snapshot can still fit.
 
 `CF_HDROP` has priority. If it is present but invalid or cannot be staged, the
 module does not send the other representations as a fallback.

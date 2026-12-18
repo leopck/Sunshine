@@ -869,7 +869,8 @@ bool readWholeSource(const FileEntry &entry, int archiveFd,
   if (!hash.good()) {
     return false;
   }
-  std::vector<std::uint8_t> buffer(kIoChunk);
+  std::vector<std::uint8_t> buffer(
+      static_cast<std::size_t>(std::min<std::uint64_t>(entry.size, kIoChunk)));
   std::uint64_t remaining = entry.size;
   while (remaining != 0) {
     const DWORD requested = static_cast<DWORD>(
@@ -962,13 +963,37 @@ struct Representation {
   std::vector<std::uint8_t> bytes;
 };
 
-bool serializeRepresentations(const std::vector<Representation> &formats,
+bool serializeRepresentations(std::vector<Representation> &formats,
                               UniqueFd &output, std::uint64_t &totalBytes) {
-  totalBytes = kCommonHeaderBytes;
-  for (const Representation &format : formats) {
-    if (!checkedAdd(totalBytes, kRepresentationHeaderBytes + format.bytes.size(),
-                    totalBytes)) {
-      return false;
+  auto computeTotal = [&](const std::vector<Representation> &items,
+                          std::uint64_t &bytesOut) -> bool {
+    bytesOut = kCommonHeaderBytes;
+    for (const Representation &format : items) {
+      if (!checkedAdd(bytesOut, kRepresentationHeaderBytes + format.bytes.size(),
+                      bytesOut)) {
+        return false;
+      }
+    }
+    return true;
+  };
+  if (!computeTotal(formats, totalBytes)) {
+    return false;
+  }
+  if (totalBytes > kMaxSnapshotBytes) {
+    const bool hasCompressedImage = std::any_of(
+        formats.begin(), formats.end(), [](const Representation &item) {
+          return item.kind == kPngKind || item.kind == kJpegKind ||
+                 item.kind == kJfifKind;
+        });
+    if (hasCompressedImage) {
+      formats.erase(std::remove_if(formats.begin(), formats.end(),
+                                   [](const Representation &item) {
+                                     return item.kind == kDibKind;
+                                   }),
+                    formats.end());
+      if (!computeTotal(formats, totalBytes)) {
+        return false;
+      }
     }
   }
   if (formats.empty() || formats.size() > kMaxRepresentations ||
@@ -978,8 +1003,8 @@ bool serializeRepresentations(const std::vector<Representation> &formats,
   output = createTemporaryFd();
   if (output.get() < 0 ||
       !writeFd(output.get(), commonHeader(kSnapshotFormatId,
-                                         static_cast<std::uint32_t>(formats.size()),
-                                         totalBytes))) {
+                                          static_cast<std::uint32_t>(formats.size()),
+                                          totalBytes))) {
     return false;
   }
   for (const Representation &format : formats) {
@@ -1132,19 +1157,7 @@ bool parseDropFiles(const std::vector<std::uint8_t> &bytes,
     }
   }
   if (!doubleNull) {
-    const std::size_t start = unit;
-    while (unit < availableUnits && p[unit] != L'\0') {
-      ++unit;
-    }
-    if (unit >= availableUnits || unit == start || unit - start > 32767 ||
-        sources.size() >= kMaxFileEntries) {
-      return false;
-    }
-    sources.emplace_back(p + start, unit - start);
-    ++unit;
-    if (unit >= availableUnits || p[unit] != L'\0') {
-      return false;
-    }
+    return false;
   }
   return !sources.empty();
 }
@@ -1191,13 +1204,24 @@ CloneResult cloneClipboard(HWND owner, DWORD expectedSequence,
     if (!cloneGlobal(
             static_cast<HGLOBAL>(GetClipboardData(map.clipboardFormat)),
             kMaxSnapshotBytes, format.bytes)) {
-      return CloneResult::Invalid;
+      if (GetClipboardSequenceNumber() != expectedSequence) {
+        return CloneResult::Stale;
+      }
+      continue;
     }
-    if (map.kind == kTextKind &&
-        (format.bytes.size() < 2 || (format.bytes.size() & 1) != 0 ||
-         format.bytes[format.bytes.size() - 2] != 0 ||
-         format.bytes.back() != 0)) {
-      return CloneResult::Invalid;
+    if (map.kind == kTextKind) {
+      const std::size_t units = format.bytes.size() / sizeof(wchar_t);
+      std::size_t nulUnit = units;
+      for (std::size_t unit = 0; unit != units; ++unit) {
+        if (format.bytes[unit * 2] == 0 && format.bytes[unit * 2 + 1] == 0) {
+          nulUnit = unit;
+          break;
+        }
+      }
+      if (nulUnit == units) {
+        continue;
+      }
+      format.bytes.resize((nulUnit + 1) * sizeof(wchar_t));
     }
     formats.push_back(std::move(format));
   }
@@ -1417,6 +1441,7 @@ bool extractFileArchive(int fd, std::uint64_t totalBytes,
     return false;
   }
   std::uint64_t totalFileBytes = 0;
+  std::vector<std::uint8_t> buffer;
   for (std::uint32_t index = 0; index != common.count; ++index) {
     if (stopping.load()) {
       return false;
@@ -1482,7 +1507,11 @@ bool extractFileArchive(int fd, std::uint64_t totalBytes,
       if (!hash.good()) {
         return false;
       }
-      std::vector<std::uint8_t> buffer(kIoChunk);
+      const std::size_t bufferBytes = static_cast<std::size_t>(
+          std::min<std::uint64_t>(entry.size, kIoChunk));
+      if (buffer.size() < bufferBytes) {
+        buffer.resize(bufferBytes);
+      }
       std::uint64_t remaining = entry.size;
       while (remaining != 0) {
         const std::size_t requested = static_cast<std::size_t>(
@@ -1846,6 +1875,9 @@ struct Manager::Impl {
     }
     if (cloned == CloneResult::Stale) {
       observedSequence = GetClipboardSequenceNumber();
+      if (!publishedRoot.empty() && observedSequence != publishedSequence) {
+        retirePublished();
+      }
       scheduleLatest(window);
       return;
     }
@@ -1873,6 +1905,9 @@ struct Manager::Impl {
     const DWORD current = GetClipboardSequenceNumber();
     if (current != sequence) {
       observedSequence = current;
+      if (!publishedRoot.empty() && observedSequence != publishedSequence) {
+        retirePublished();
+      }
       scheduleLatest(window);
       return;
     }

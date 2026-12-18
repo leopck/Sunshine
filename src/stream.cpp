@@ -1189,7 +1189,7 @@ namespace stream {
   }
 
   int send_clipboard_message(session_t *session, control_server_t *server, const std::string_view &plaintext) {
-    constexpr auto max_plaintext_size = ProductivityClipboard::MAX_ENVELOPED_FRAME_BYTES - 4;
+    constexpr auto max_plaintext_size = ProductivityClipboard::MAX_ENVELOPED_FRAME_BYTES;
     if (!session->control.peer || plaintext.size() > max_plaintext_size) {
       return -1;
     }

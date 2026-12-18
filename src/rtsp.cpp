@@ -1166,7 +1166,8 @@ namespace rtsp_stream {
       // scales with pixel count, and the capture backend already scales to the encode resolution.
       config::cap_stream_resolution(config.monitor.width, config.monitor.height);
 #ifdef _WIN32
-      if (config.mlFeatureFlags & ML_FF_COMBINED_DISPLAY_V1) {
+      if ((config.mlFeatureFlags & ML_FF_COMBINED_DISPLAY_V1) &&
+          video::last_encoder_probe_supports_combined_display) {
         config.monitor.captureCombinedDisplay = true;
         config.monitor.width = GetSystemMetrics(SM_CXVIRTUALSCREEN);
         config.monitor.height = GetSystemMetrics(SM_CYVIRTUALSCREEN);

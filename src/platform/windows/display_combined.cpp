@@ -46,9 +46,13 @@ namespace platf::dxgi {
       // cannot enter free_images until the compositor has finished with it.
       std::shared_ptr<img_d3d_t> latest;
       std::vector<std::shared_ptr<platf::img_t>> free_images;
-      texture2d_t parent_texture;
-      const img_d3d_t *parent_texture_image = nullptr;
-      HANDLE parent_texture_handle = nullptr;
+      struct shared_texture_t {
+        const img_d3d_t *image = nullptr;
+        HANDLE handle = nullptr;
+        texture2d_t texture;
+        keyed_mutex_t mutex;
+      };
+      std::vector<shared_texture_t> parent_textures;
     };
 
     explicit impl_t(display_combined_vram_t &display):
@@ -69,6 +73,7 @@ namespace platf::dxgi {
     }
 
     void capture_child(child_t &child) {
+      syncThreadDesktop();
       while (!stopping.load(std::memory_order_relaxed)) {
         auto pull_free_image = [this, &child](std::shared_ptr<platf::img_t> &img_out) {
           if (stopping.load(std::memory_order_relaxed)) {
@@ -153,6 +158,12 @@ namespace platf::dxgi {
         if (child.capture_thread.joinable()) {
           child.capture_thread.join();
         }
+      }
+      std::scoped_lock lock {state_mutex};
+      for (auto &child : children) {
+        child.parent_textures.clear();
+        child.latest.reset();
+        child.free_images.clear();
       }
     }
 
@@ -486,26 +497,38 @@ namespace platf::dxgi {
         return capture_e::capture_error;
       }
 
-      if (child.parent_texture_image != source.get() || child.parent_texture_handle != source->encoder_texture_handle) {
-        child.parent_texture.reset();
-        child.parent_texture_image = nullptr;
-        child.parent_texture_handle = nullptr;
+      auto cached = std::ranges::find_if(child.parent_textures, [&source](const impl_t::child_t::shared_texture_t &entry) {
+        return entry.image == source.get() && entry.handle == source->encoder_texture_handle;
+      });
+      if (cached == child.parent_textures.end()) {
+        impl_t::child_t::shared_texture_t opened;
+        opened.image = source.get();
+        opened.handle = source->encoder_texture_handle;
         auto status = impl->parent_device1->OpenSharedResource1(
           source->encoder_texture_handle,
           IID_ID3D11Texture2D,
-          (void **) &child.parent_texture
+          (void **) &opened.texture
         );
-        if (FAILED(status) || !child.parent_texture) {
+        if (FAILED(status) || !opened.texture) {
           BOOST_LOG(error) << "Failed to open shared texture from output ["sv << child.display_name
                            << "] on the parent D3D11 device [0x"sv << util::hex(status).to_string_view()
                            << "]; combined capture requires cross-device NT resource sharing"sv;
           return capture_e::capture_error;
         }
-        child.parent_texture_image = source.get();
-        child.parent_texture_handle = source->encoder_texture_handle;
+        status = opened.texture->QueryInterface(IID_IDXGIKeyedMutex, (void **) &opened.mutex);
+        if (FAILED(status) || !opened.mutex) {
+          BOOST_LOG(error) << "Failed to query parent-device IDXGIKeyedMutex for output ["sv << child.display_name
+                           << "] [0x"sv << util::hex(status).to_string_view() << ']';
+          return capture_e::capture_error;
+        }
+        if (child.parent_textures.size() >= 4) {
+          child.parent_textures.erase(child.parent_textures.begin());
+        }
+        child.parent_textures.push_back(std::move(opened));
+        cached = std::prev(child.parent_textures.end());
       }
 
-      texture_lock_helper source_lock {source->capture_mutex.get()};
+      texture_lock_helper source_lock {cached->mutex.get()};
       if (!source_lock.lock()) {
         BOOST_LOG(error) << "Failed to lock the latest texture from combined output ["sv << child.display_name << ']';
         return capture_e::capture_error;
@@ -525,7 +548,7 @@ namespace platf::dxgi {
         static_cast<UINT>(child.destination_x),
         static_cast<UINT>(child.destination_y),
         0,
-        child.parent_texture.get(),
+        cached->texture.get(),
         0,
         &source_box
       );

@@ -286,3 +286,62 @@ TEST(ProductivityClipboardTests, RejectsOversizedAndDiscontinuousTransfersWithou
   receiver.stop();
   fake_managers.erase(incoming_manager);
 }
+
+TEST(ProductivityClipboardTests, FlightWindowStopsSpinAndAbortDoesNotCorruptNextTransfer) {
+  stream::ProductivityClipboard sender;
+  sender.start();
+  auto *outgoing_manager = last_started_manager;
+
+  // Queue a transfer larger than the 1 MiB flight window (1.5 MiB) plus a second transfer.
+  std::vector<std::uint8_t> large(1536 * 1024, 0x5A);
+  std::vector<std::uint8_t> small(64, 0xA5);
+  const int fd1 = temporaryDescriptor(large);
+  const int fd2 = temporaryDescriptor(small);
+  ASSERT_GE(fd1, 0);
+  ASSERT_GE(fd2, 0);
+  fake_managers[outgoing_manager].send(1, large.size(), fd1);
+  fake_managers[outgoing_manager].send(1, small.size(), fd2);
+
+  std::size_t frames_sent = 0;
+  std::uint32_t first_id = 0;
+  sender.pump([&](const std::string_view &payload) {
+    EXPECT_LE(payload.size(), stream::ProductivityClipboard::MAX_ENVELOPED_FRAME_BYTES);
+    if (frames_sent == 0) {
+      first_id = packetId(payload);
+    }
+    ++frames_sent;
+    return 0;
+  });
+  // Exactly 1 MiB (64 x 16 KiB) sent, now flight window is full so hasPendingOutput must be false.
+  EXPECT_EQ(frames_sent, 64U);
+  EXPECT_FALSE(sender.hasPendingOutput());
+
+  // Now simulate an abort arriving synchronously during the next pump after an ACK opens space.
+  const auto ack = packet(1, 4, first_id, 1, large.size(), 256 * 1024);
+  sender.handlePacket(std::string_view {reinterpret_cast<const char *>(ack.data()), ack.size()},
+                      [](const std::string_view &) { return 0; });
+  EXPECT_TRUE(sender.hasPendingOutput());
+
+  bool aborted_first = false;
+  std::vector<std::uint32_t> seen_ids;
+  sender.pump([&](const std::string_view &payload) {
+    const auto id = packetId(payload);
+    seen_ids.push_back(id);
+    if (!aborted_first && id == first_id) {
+      aborted_first = true;
+      const auto abort_pkt = packet(1, 8, first_id, 1, large.size(), 0);
+      sender.handlePacket(std::string_view {reinterpret_cast<const char *>(abort_pkt.data()), abort_pkt.size()},
+                          [](const std::string_view &) { return 0; });
+    }
+    return 0;
+  });
+
+  // Second transfer must still be delivered cleanly after the first was aborted.
+  ASSERT_EQ(seen_ids.size(), 2U);
+  EXPECT_EQ(seen_ids[0], first_id);
+  EXPECT_EQ(seen_ids[1], first_id + 2);
+  EXPECT_FALSE(sender.hasPendingOutput());
+
+  sender.stop();
+  fake_managers.erase(outgoing_manager);
+}

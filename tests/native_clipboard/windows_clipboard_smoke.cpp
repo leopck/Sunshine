@@ -632,6 +632,29 @@ TEST_F(NativeClipboardTest, StagesExplorerDirectoryAndBinaryContents) {
   receiver.stop();
   EXPECT_FALSE(echo.available());
 }
+
+TEST_F(NativeClipboardTest, TrimsPaddedUnicodeWithTrailingGarbage) {
+  Manager source;
+  Outbox outbound;
+  ASSERT_TRUE(attach(source, outbound));
+  const auto expected = wideBytes(L"Padded text \u03bb");
+  Bytes padded = expected;
+  padded.insert(padded.end(), {0xDE, 0xAD, 0xBE, 0xEF, 0x42, 0x43});
+  {
+    ClipboardGuard clipboard;
+    ASSERT_TRUE(clipboard.open);
+    ASSERT_TRUE(EmptyClipboard());
+    ASSERT_TRUE(setBytes(CF_UNICODETEXT, padded));
+  }
+  const auto packet = outbound.take();
+  ASSERT_TRUE(packet.has_value());
+  ASSERT_EQ(packet->format, productivity::clipboard::kSnapshotFormatId);
+  source.stop();
+
+  const auto entries = decodeSnapshot(packet->bytes);
+  ASSERT_EQ(entries.size(), 1u);
+  EXPECT_EQ(entries.at(1), expected);
+}
 } // namespace
 
 int main(int argc, char **argv) {

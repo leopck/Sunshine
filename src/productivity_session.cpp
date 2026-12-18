@@ -26,6 +26,9 @@
 
   #include "platform/windows/misc.h"
   #include "productivity/clipboard.h"
+  #ifdef _WIN32
+    #include <windows.h>
+  #endif
 #endif
 
 namespace stream {
@@ -123,6 +126,66 @@ namespace stream {
     std::mutex manager_mutex;
     productivity::clipboard::Manager *active_manager = nullptr;
 #endif
+
+    FILE *create_temp_file() {
+#ifdef _WIN32
+      wchar_t temp_dir[MAX_PATH + 1];
+      const DWORD len = GetTempPathW(MAX_PATH + 1, temp_dir);
+      if (len == 0 || len > MAX_PATH) {
+        return nullptr;
+      }
+      static std::atomic<std::uint64_t> serial {0};
+      const DWORD pid = GetCurrentProcessId();
+      for (unsigned attempt = 0; attempt < 32; ++attempt) {
+        const auto seq = serial.fetch_add(1, std::memory_order_relaxed);
+        const auto tick = GetTickCount64();
+        wchar_t path[MAX_PATH + 64];
+        const int written = _snwprintf_s(
+          path,
+          sizeof(path) / sizeof(path[0]),
+          _TRUNCATE,
+          L"%spcb-rx-%lu-%llx-%llu.tmp",
+          temp_dir,
+          static_cast<unsigned long>(pid),
+          static_cast<unsigned long long>(tick),
+          static_cast<unsigned long long>(seq)
+        );
+        if (written <= 0) {
+          return nullptr;
+        }
+        HANDLE handle = CreateFileW(
+          path,
+          GENERIC_READ | GENERIC_WRITE,
+          FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+          nullptr,
+          CREATE_NEW,
+          FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE,
+          nullptr
+        );
+        if (handle == INVALID_HANDLE_VALUE) {
+          const DWORD err = GetLastError();
+          if (err == ERROR_FILE_EXISTS || err == ERROR_ALREADY_EXISTS) {
+            continue;
+          }
+          return nullptr;
+        }
+        const int fd = _open_osfhandle(reinterpret_cast<intptr_t>(handle), _O_RDWR | _O_BINARY);
+        if (fd < 0) {
+          CloseHandle(handle);
+          return nullptr;
+        }
+        FILE *file = _fdopen(fd, "w+b");
+        if (!file) {
+          _close(fd);
+          return nullptr;
+        }
+        return file;
+      }
+      return nullptr;
+#else
+      return std::tmpfile();
+#endif
+    }
   }
 
   struct ProductivityClipboard::impl_t {
@@ -352,7 +415,7 @@ namespace stream {
           fail_receive(send, id, format, total, flags & flag_end);
           return;
         }
-        receive.file = std::tmpfile();
+        receive.file = create_temp_file();
         if (!receive.file) {
           fail_receive(send, id, format, total, flags & flag_end);
           return;
@@ -397,50 +460,66 @@ namespace stream {
         return false;
       }
       const auto &active = outgoing.front();
-      return active.sent < active.total ||
-             (active.total == 0 && active.acked == 0) ||
-             active.sent - active.acked < max_flight_bytes;
+      return (active.sent < active.total || active.total == 0) &&
+             (active.sent - active.acked < max_flight_bytes);
     }
 
     void pump(const send_fn_t &send) {
       // Bound work per pass so normal input/control packets retain priority.
       for (int budget = 0; running && budget < 64; ++budget) {
-        transfer_t *active;
+        std::uint32_t transfer_id = 0;
+        std::uint32_t transfer_format = 0;
+        std::uint64_t transfer_total = 0;
+        std::uint64_t offset = 0;
+        int fd = -1;
         {
           std::lock_guard lock {outgoing_mutex};
-          if (outgoing.empty()) {
+          if (!running || outgoing.empty()) {
             return;
           }
-          active = &outgoing.front();
-          if (!running || active->sent - active->acked >= max_flight_bytes) {
+          const auto &active = outgoing.front();
+          if (active.sent - active.acked >= max_flight_bytes) {
             return;
           }
+          if (active.sent >= active.total && active.total != 0) {
+            return;
+          }
+          transfer_id = active.id;
+          transfer_format = active.format;
+          transfer_total = active.total;
+          offset = active.sent;
+          fd = active.fd;
         }
 
-        const auto remaining = active->total - active->sent;
+        const auto remaining = transfer_total - offset;
         const auto size = static_cast<unsigned int>(std::min<std::uint64_t>(remaining, max_chunk_size));
-        const auto offset = active->sent;
         auto flags = static_cast<std::uint16_t>(offset == 0 ? flag_start : 0);
-        if (offset + size == active->total) {
+        if (offset + size == transfer_total) {
           flags |= flag_end;
-        } else if (remaining == 0) {
-          return;
         }
 
         std::array<std::uint8_t, max_chunk_size> data;
 #if defined(_WIN32) || defined(SUNSHINE_TESTS)
-        if (size && (_lseeki64(active->fd, offset, SEEK_SET) != static_cast<long long>(offset) ||
-                     _read(active->fd, data.data(), size) != static_cast<int>(size))) {
+        if (size && (_lseeki64(fd, offset, SEEK_SET) != static_cast<long long>(offset) ||
+                     _read(fd, data.data(), size) != static_cast<int>(size))) {
           BOOST_LOG(warning) << "Clipboard transfer source could not be read completely"sv;
-          emit(send, flag_abort, active->id, active->format, active->total, offset);
+          emit(send, flag_abort, transfer_id, transfer_format, transfer_total, offset);
           std::lock_guard lock {outgoing_mutex};
-          close_fd(outgoing.front().fd);
-          outgoing.pop_front();
+          if (!outgoing.empty() && outgoing.front().id == transfer_id) {
+            close_fd(outgoing.front().fd);
+            outgoing.pop_front();
+          }
           continue;
         }
 #endif
-        active->sent += size;
-        if (emit(send, flags, active->id, active->format, active->total,
+        {
+          std::lock_guard lock {outgoing_mutex};
+          if (!running || outgoing.empty() || outgoing.front().id != transfer_id) {
+            return;
+          }
+          outgoing.front().sent = offset + size;
+        }
+        if (emit(send, flags, transfer_id, transfer_format, transfer_total,
                  offset, data.data(), size)) {
           BOOST_LOG(warning) << "Failed to enqueue a clipboard control packet"sv;
           running = false;
@@ -449,10 +528,12 @@ namespace stream {
         }
         if (flags & flag_end) {
           std::lock_guard lock {outgoing_mutex};
+          if (!outgoing.empty() && outgoing.front().id == transfer_id) {
 #if defined(_WIN32) || defined(SUNSHINE_TESTS)
-          close_fd(active->fd);
+            close_fd(outgoing.front().fd);
 #endif
-          outgoing.pop_front();
+            outgoing.pop_front();
+          }
         }
       }
     }
