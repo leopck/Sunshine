@@ -401,9 +401,9 @@ namespace platf::dxgi {
   capture_e display_combined_vram_t::capture(
     const push_captured_image_cb_t &push_captured_image_cb,
     const pull_free_image_cb_t &pull_free_image_cb,
-    bool *cursor
+    const std::atomic<bool> *cursor
   ) {
-    if (!impl->start(*cursor)) {
+    if (!impl->start(cursor && cursor->load(std::memory_order_relaxed))) {
       return capture_e::capture_error;
     }
     auto stop_children = util::fail_guard([this]() {
