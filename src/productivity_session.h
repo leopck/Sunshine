@@ -17,6 +17,28 @@ namespace stream {
   class ProductivityClipboard {
   public:
     using send_fn_t = std::function<int(const std::string_view &)>;  ///< Enqueue one frame; return zero on success.
+    using wake_fn_t = std::function<void()>;  ///< Thread-safe request to run the control loop now.
+
+    /**
+     * @brief Cumulative transport counters since construction.
+     *
+     * Transfers count completed transfers only: the END chunk was sent, or a
+     * received transfer was handed to the clipboard manager. Durations are
+     * steady-clock microseconds.
+     */
+    struct Telemetry {
+      std::uint64_t transfers_sent = 0;  ///< Outgoing transfers whose END chunk was sent.
+      std::uint64_t transfers_received = 0;  ///< Incoming transfers handed to the clipboard manager.
+      std::uint64_t in_memory_sent = 0;  ///< Sent transfers read from RAM.
+      std::uint64_t in_memory_received = 0;  ///< Received transfers reassembled in RAM.
+      std::uint64_t disk_sent = 0;  ///< Sent transfers read from a file descriptor.
+      std::uint64_t disk_received = 0;  ///< Received transfers reassembled in a temporary file.
+      std::uint64_t pump_passes = 0;  ///< pump() calls that found a queued transfer; idle calls do not count.
+      std::uint64_t chunks_sent = 0;  ///< Data chunks sent, including empty START|END chunks.
+      std::uint64_t flight_window_stalls = 0;  ///< pump() passes stopped by a full flight window.
+      std::uint64_t last_enqueue_to_first_send_us = 0;  ///< Queue wait of the last transfer that started sending.
+      std::uint64_t last_transfer_us = 0;  ///< First chunk to END chunk of the last completed transfer, either direction.
+    };
 
     static constexpr std::size_t MAX_ENVELOPED_FRAME_BYTES = 4 + 28 + 16 * 1024;  ///< Largest cleartext V2 packet, including headers.
 
@@ -38,8 +60,13 @@ namespace stream {
      *
      * Only one Windows clipboard owner may run on the host. Other platforms do
      * not start a native capture worker.
+     *
+     * @param wake Optional callback run on the clipboard worker after a new
+     *             outbound transfer is queued, so the control loop can send it
+     *             without waiting for its idle timeout. It must stay callable
+     *             until this object is destroyed.
      */
-    void start();
+    void start(wake_fn_t wake = {});
 
     /**
      * @brief Stop producing new outbound frames without joining the native worker.
@@ -64,6 +91,12 @@ namespace stream {
      * @param send Callback that writes replies on the same serialized encrypted control thread.
      */
     void handlePacket(const std::string_view &payload, const send_fn_t &send);
+
+    /**
+     * @brief Copy the transport counters. Thread-safe.
+     * @return Counters accumulated since construction.
+     */
+    Telemetry telemetry() const;
 
   private:
     struct impl_t;

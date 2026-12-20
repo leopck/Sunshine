@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <atomic>
 #include <array>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <deque>
@@ -47,7 +48,27 @@ namespace stream {
     constexpr std::uint64_t max_snapshot_bytes = 64ULL * 1024 * 1024;
     constexpr std::uint64_t max_archive_bytes = 16ULL * 1024 * 1024 * 1024;
     constexpr std::size_t max_waiting_transfers = 2;
+    constexpr std::uint32_t snapshot_format = 1;
+    constexpr std::uint32_t archive_format = 2;
+    // Snapshots up to this size move through RAM on both ends; larger
+    // snapshots and every file archive use a temporary file.
+    constexpr std::uint64_t in_memory_staging_max_bytes = 4ULL * 1024 * 1024;
+    // Six 16 KiB chunks (96 KiB) per pass keep a bulk transfer from delaying
+    // input and control packets on the same thread by more than one slice.
+    constexpr int max_chunks_per_pump = 6;
     static_assert(packet_header_size + max_chunk_size == ProductivityClipboard::MAX_ENVELOPED_FRAME_BYTES);
+#if defined(_WIN32) || defined(SUNSHINE_TESTS)
+    static_assert(snapshot_format == productivity::clipboard::kSnapshotFormatId);
+    static_assert(archive_format == productivity::clipboard::kFileArchiveFormatId);
+    static_assert(max_snapshot_bytes == productivity::clipboard::kMaxSnapshotBytes);
+    static_assert(in_memory_staging_max_bytes == productivity::clipboard::kInMemoryStagingMaxBytes);
+#endif
+
+    std::uint64_t elapsed_us(std::chrono::steady_clock::time_point since,
+                             std::chrono::steady_clock::time_point until) {
+      return static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::microseconds>(until - since).count());
+    }
 
     void put16(std::uint8_t *out, std::uint16_t value) {
       out[0] = value;
@@ -87,8 +108,8 @@ namespace stream {
     }
 
     bool valid_format_size(std::uint32_t format, std::uint64_t size) {
-      return (format == 1 && size <= max_snapshot_bytes) ||
-             (format == 2 && size <= max_archive_bytes);
+      return (format == snapshot_format && size <= max_snapshot_bytes) ||
+             (format == archive_format && size <= max_archive_bytes);
     }
 
 #if defined(_WIN32) || defined(SUNSHINE_TESTS)
@@ -189,30 +210,48 @@ namespace stream {
   }
 
   struct ProductivityClipboard::impl_t {
+    using clock = std::chrono::steady_clock;
+
     struct transfer_t {
       std::uint32_t id = 0;
       std::uint32_t format = 0;
       std::uint64_t total = 0;
       std::uint64_t sent = 0;
       std::uint64_t acked = 0;
-      int fd = -1;
+      int fd = -1;  ///< Source descriptor; -1 when the payload is in buffer.
+      std::vector<std::uint8_t> buffer;  ///< In-memory payload, used when fd is -1.
+      clock::time_point enqueued_at;
+      clock::time_point first_sent_at;
     };
 
     struct receive_t {
       bool discarding = false;
+      bool in_memory = false;  ///< Reassembling into buffer instead of file.
       std::uint32_t id = 0;
       std::uint32_t format = 0;
       std::uint64_t total = 0;
       std::uint64_t received = 0;
       std::uint64_t last_acked = 0;
       FILE *file = nullptr;
+      std::vector<std::uint8_t> buffer;
+      clock::time_point started_at;
+    };
+
+    struct pass_t {
+      bool active = false;  ///< A transfer was queued.
+      bool stalled = false;  ///< The flight window stopped the pass.
+      std::uint64_t chunks = 0;
     };
 
     std::atomic<bool> running {false};
+    std::atomic<bool> summary_logged {false};
     std::uint32_t next_id = 2;
     receive_t receive;
     std::mutex outgoing_mutex;
     std::deque<transfer_t> outgoing;
+    wake_fn_t wake;
+    std::mutex telemetry_mutex;
+    Telemetry stats;
 #if defined(_WIN32) || defined(SUNSHINE_TESTS)
     std::unique_ptr<productivity::clipboard::Manager> manager;
 #endif
@@ -244,6 +283,54 @@ namespace stream {
       return send(std::string_view {reinterpret_cast<const char *>(packet.data()), packet.size()});
     }
 
+    void notify() {
+      if (wake) {
+        wake();
+      }
+    }
+
+    void record_completed(bool sent, bool in_memory, clock::time_point started) {
+      const auto duration = elapsed_us(started, clock::now());
+      std::lock_guard lock {telemetry_mutex};
+      if (sent) {
+        ++stats.transfers_sent;
+        ++(in_memory ? stats.in_memory_sent : stats.disk_sent);
+      } else {
+        ++stats.transfers_received;
+        ++(in_memory ? stats.in_memory_received : stats.disk_received);
+      }
+      stats.last_transfer_us = duration;
+    }
+
+    void log_summary() {
+      Telemetry t;
+      {
+        std::lock_guard lock {telemetry_mutex};
+        t = stats;
+      }
+      if (!t.transfers_sent && !t.transfers_received) {
+        return;
+      }
+      BOOST_LOG(debug) << "Clipboard transport: sent "sv << t.transfers_sent
+                       << " ("sv << t.in_memory_sent << " RAM, "sv << t.disk_sent << " file), received "sv
+                       << t.transfers_received << " ("sv << t.in_memory_received << " RAM, "sv
+                       << t.disk_received << " file); "sv << t.chunks_sent << " chunks in "sv
+                       << t.pump_passes << " passes, "sv << t.flight_window_stalls
+                       << " window stalls; last queue wait "sv << t.last_enqueue_to_first_send_us
+                       << " us, last transfer "sv << t.last_transfer_us << " us"sv;
+#if defined(_WIN32) || defined(SUNSHINE_TESTS)
+      if (manager) {
+        const auto m = manager->telemetry();
+        BOOST_LOG(debug) << "Clipboard manager: captures "sv << m.captureCount
+                         << " ("sv << m.inMemoryCaptures << " RAM, "sv << m.diskCaptures << " file), applies "sv
+                         << m.applyCount << " ("sv << m.inMemoryApplies << " RAM, "sv << m.diskApplies
+                         << " file); last capture "sv << m.lastCaptureUs << " us, last apply "sv
+                         << m.lastApplyUs << " us; bytes sent "sv << m.bytesSent << ", received "sv
+                         << m.bytesReceived;
+      }
+#endif
+    }
+
     void reset_receive() {
       if (receive.file) {
         std::fclose(receive.file);
@@ -270,6 +357,9 @@ namespace stream {
 #if !defined(_WIN32) && !defined(SUNSHINE_TESTS)
       return false;
 #else
+      if (receive.in_memory) {
+        return manager && manager->applyRemoteBuffer(receive.format, std::move(receive.buffer));
+      }
       int fd = -1;
       if (std::fflush(receive.file) == 0 && !std::ferror(receive.file) &&
           _fseeki64(receive.file, 0, SEEK_SET) == 0) {
@@ -319,18 +409,43 @@ namespace stream {
           close_fd(fd);
           return;
         }
-        const auto id = next_id;
+        transfer_t transfer;
+        transfer.id = next_id;
+        transfer.format = format;
+        transfer.total = total;
+        transfer.fd = fd;
+        transfer.enqueued_at = clock::now();
         next_id += 2;
-        outgoing.push_back({id, format, total});
-        outgoing.back().fd = fd;
-        fd = -1;
+        outgoing.push_back(std::move(transfer));
       }
-      close_fd(fd);
+      notify();
 #else
       (void) format;
       (void) total;
       (void) fd;
 #endif
+    }
+
+    bool enqueue_buffer(std::uint32_t format, std::vector<std::uint8_t> &&bytes) {
+      if (!running || format != snapshot_format || bytes.size() > in_memory_staging_max_bytes) {
+        return false;
+      }
+      {
+        std::lock_guard lock {outgoing_mutex};
+        if (!running || outgoing.size() >= max_waiting_transfers) {
+          return false;
+        }
+        transfer_t transfer;
+        transfer.id = next_id;
+        transfer.format = format;
+        transfer.total = bytes.size();
+        transfer.buffer = std::move(bytes);
+        transfer.enqueued_at = clock::now();
+        next_id += 2;
+        outgoing.push_back(std::move(transfer));
+      }
+      notify();
+      return true;
     }
 
     void handle_ack(std::uint32_t id, std::uint32_t format,
@@ -347,7 +462,7 @@ namespace stream {
     }
 
     void handle_abort(std::uint32_t id, std::uint32_t format) {
-      if ((receive.file || receive.discarding) &&
+      if ((receive.file || receive.in_memory || receive.discarding) &&
           receive.id == id && receive.format == format) {
         reset_receive();
       }
@@ -415,12 +530,18 @@ namespace stream {
           fail_receive(send, id, format, total, flags & flag_end);
           return;
         }
-        receive.file = create_temp_file();
-        if (!receive.file) {
-          fail_receive(send, id, format, total, flags & flag_end);
-          return;
+        receive.started_at = clock::now();
+        if (format == snapshot_format && total <= in_memory_staging_max_bytes) {
+          receive.in_memory = true;
+          receive.buffer.reserve(static_cast<std::size_t>(total));
+        } else {
+          receive.file = create_temp_file();
+          if (!receive.file) {
+            fail_receive(send, id, format, total, flags & flag_end);
+            return;
+          }
         }
-      } else if (!receive.file) {
+      } else if (!receive.file && !receive.in_memory) {
         fail_receive(send, id, format, total, flags & flag_end);
         return;
       }
@@ -429,9 +550,13 @@ namespace stream {
         fail_receive(send, id, format, total, flags & flag_end);
         return;
       }
-      if (size && std::fwrite(data, 1, size, receive.file) != size) {
-        fail_receive(send, id, format, total, flags & flag_end);
-        return;
+      if (size) {
+        if (receive.in_memory) {
+          receive.buffer.insert(receive.buffer.end(), data, data + size);
+        } else if (std::fwrite(data, 1, size, receive.file) != size) {
+          fail_receive(send, id, format, total, flags & flag_end);
+          return;
+        }
       }
       receive.received = offset + size;
 
@@ -443,11 +568,14 @@ namespace stream {
         const auto completed_id = receive.id;
         const auto completed_format = receive.format;
         const auto completed_total = receive.total;
+        const auto completed_in_memory = receive.in_memory;
+        const auto started_at = receive.started_at;
         if (!apply_completed()) {
           fail_receive(send, completed_id, completed_format, completed_total, true);
           return;
         }
         reset_receive();
+        record_completed(false, completed_in_memory, started_at);
         emit(send, flag_ack, completed_id, completed_format, completed_total, completed_total);
       } else if (receive.received - receive.last_acked >= ack_interval) {
         acknowledge(send, receive.received);
@@ -465,30 +593,59 @@ namespace stream {
     }
 
     void pump(const send_fn_t &send) {
+      const auto pass = pump_slice(send);
+      if (!pass.active) {
+        return;
+      }
+      std::lock_guard lock {telemetry_mutex};
+      ++stats.pump_passes;
+      stats.chunks_sent += pass.chunks;
+      if (pass.stalled) {
+        ++stats.flight_window_stalls;
+      }
+    }
+
+    pass_t pump_slice(const send_fn_t &send) {
+      pass_t pass;
       // Bound work per pass so normal input/control packets retain priority.
-      for (int budget = 0; running && budget < 64; ++budget) {
+      for (int budget = 0; running && budget < max_chunks_per_pump; ++budget) {
         std::uint32_t transfer_id = 0;
         std::uint32_t transfer_format = 0;
         std::uint64_t transfer_total = 0;
         std::uint64_t offset = 0;
         int fd = -1;
+        // Only this thread removes or changes the active transfer, and deque
+        // growth keeps element references valid, so the pointer stays usable
+        // after the lock is released.
+        const std::uint8_t *chunk = nullptr;
         {
           std::lock_guard lock {outgoing_mutex};
           if (!running || outgoing.empty()) {
-            return;
+            return pass;
           }
-          const auto &active = outgoing.front();
+          auto &active = outgoing.front();
+          pass.active = true;
           if (active.sent - active.acked >= max_flight_bytes) {
-            return;
+            pass.stalled = true;
+            return pass;
           }
           if (active.sent >= active.total && active.total != 0) {
-            return;
+            return pass;
           }
           transfer_id = active.id;
           transfer_format = active.format;
           transfer_total = active.total;
           offset = active.sent;
           fd = active.fd;
+          if (fd < 0) {
+            chunk = active.buffer.data() + offset;
+          }
+          if (offset == 0) {
+            active.first_sent_at = clock::now();
+            const auto waited = elapsed_us(active.enqueued_at, active.first_sent_at);
+            std::lock_guard stats_lock {telemetry_mutex};
+            stats.last_enqueue_to_first_send_us = waited;
+          }
         }
 
         const auto remaining = transfer_total - offset;
@@ -498,44 +655,58 @@ namespace stream {
           flags |= flag_end;
         }
 
-        std::array<std::uint8_t, max_chunk_size> data;
 #if defined(_WIN32) || defined(SUNSHINE_TESTS)
-        if (size && (_lseeki64(fd, offset, SEEK_SET) != static_cast<long long>(offset) ||
-                     _read(fd, data.data(), size) != static_cast<int>(size))) {
-          BOOST_LOG(warning) << "Clipboard transfer source could not be read completely"sv;
-          emit(send, flag_abort, transfer_id, transfer_format, transfer_total, offset);
-          std::lock_guard lock {outgoing_mutex};
-          if (!outgoing.empty() && outgoing.front().id == transfer_id) {
-            close_fd(outgoing.front().fd);
-            outgoing.pop_front();
+        std::array<std::uint8_t, max_chunk_size> data;
+        if (fd >= 0) {
+          if (size && (_lseeki64(fd, offset, SEEK_SET) != static_cast<long long>(offset) ||
+                       _read(fd, data.data(), size) != static_cast<int>(size))) {
+            BOOST_LOG(warning) << "Clipboard transfer source could not be read completely"sv;
+            emit(send, flag_abort, transfer_id, transfer_format, transfer_total, offset);
+            std::lock_guard lock {outgoing_mutex};
+            if (!outgoing.empty() && outgoing.front().id == transfer_id) {
+              close_fd(outgoing.front().fd);
+              outgoing.pop_front();
+            }
+            continue;
           }
-          continue;
+          chunk = data.data();
         }
 #endif
+        clock::time_point first_sent_at;
         {
           std::lock_guard lock {outgoing_mutex};
           if (!running || outgoing.empty() || outgoing.front().id != transfer_id) {
-            return;
+            return pass;
           }
           outgoing.front().sent = offset + size;
+          first_sent_at = outgoing.front().first_sent_at;
         }
         if (emit(send, flags, transfer_id, transfer_format, transfer_total,
-                 offset, data.data(), size)) {
+                 offset, chunk, size)) {
           BOOST_LOG(warning) << "Failed to enqueue a clipboard control packet"sv;
           running = false;
           clear_outgoing();
-          return;
+          return pass;
         }
+        ++pass.chunks;
         if (flags & flag_end) {
-          std::lock_guard lock {outgoing_mutex};
-          if (!outgoing.empty() && outgoing.front().id == transfer_id) {
+          bool completed = false;
+          {
+            std::lock_guard lock {outgoing_mutex};
+            if (!outgoing.empty() && outgoing.front().id == transfer_id) {
 #if defined(_WIN32) || defined(SUNSHINE_TESTS)
-            close_fd(outgoing.front().fd);
+              close_fd(outgoing.front().fd);
 #endif
-            outgoing.pop_front();
+              outgoing.pop_front();
+              completed = true;
+            }
+          }
+          if (completed) {
+            record_completed(true, fd < 0, first_sent_at);
           }
         }
       }
+      return pass;
     }
   };
 
@@ -559,7 +730,9 @@ namespace stream {
 #endif
   }
 
-  void ProductivityClipboard::start() {
+  void ProductivityClipboard::start(wake_fn_t wake) {
+    // Set before the clipboard worker starts; the worker only reads it.
+    impl->wake = std::move(wake);
 #if defined(_WIN32) || defined(SUNSHINE_TESTS)
     std::lock_guard lock {manager_mutex};
 #ifndef SUNSHINE_TESTS
@@ -576,6 +749,8 @@ namespace stream {
         }, [](const char *stage, std::uint32_t nativeError) {
           BOOST_LOG(error) << "Windows clipboard startup failed at "sv << stage
                            << "; native error "sv << nativeError;
+        }, [this](std::uint32_t format, std::vector<std::uint8_t> &&bytes) {
+          return impl->enqueue_buffer(format, std::move(bytes));
         })) {
       BOOST_LOG(error) << "Failed to start the Windows clipboard monitor"sv;
       impl->manager.reset();
@@ -588,6 +763,9 @@ namespace stream {
 
   void ProductivityClipboard::stop() {
     impl->running = false;
+    if (!impl->summary_logged.exchange(true)) {
+      impl->log_summary();
+    }
   }
 
   bool ProductivityClipboard::hasPendingOutput() {
@@ -602,5 +780,10 @@ namespace stream {
     if (impl->running) {
       impl->handle_packet(payload, send);
     }
+  }
+
+  ProductivityClipboard::Telemetry ProductivityClipboard::telemetry() const {
+    std::lock_guard lock {impl->telemetry_mutex};
+    return impl->stats;
   }
 }

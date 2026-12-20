@@ -19,11 +19,18 @@ bool started = clipboard.start(
     [](const char *stage, std::uint32_t nativeError) {
       // Optional. Report startup failure without Qt or Sunshine types.
       fprintf(stderr, "Clipboard startup %s: %x\n", stage, nativeError);
+    },
+    [](std::uint32_t formatId, std::vector<std::uint8_t> &&bytes) {
+      // Optional. Snapshots up to 4 MiB arrive here instead, without %TEMP%.
+      return transportSendBuffer(formatId, std::move(bytes));
     });
 
 // The transport callback transfers the fd here, without closing it.
 bool queued = clipboard.applyRemote(formatId, totalBytes, fd);
+// A complete format-1 snapshot of at most 4 MiB can skip %TEMP% too.
+bool queuedInMemory = clipboard.applyRemoteBuffer(formatId, std::move(bytes));
 
+productivity::clipboard::Telemetry counters = clipboard.telemetry();
 clipboard.stop();
 ```
 
@@ -57,6 +64,61 @@ The public format IDs and size limits are namespace constants:
 | Filename component | 255 UTF-16 units |
 | Remote transfers waiting behind the active one | 2 |
 | Cloned CF_HDROP path list | 16 MiB |
+| In-memory snapshot, including wire headers | 4 MiB |
+
+## In-memory fast path
+
+Most clipboard snapshots are small. For them a `%TEMP%` file, its handle, and
+its writes and reads cost more than the data. Snapshots up to
+`kInMemoryStagingMaxBytes` (4 MiB, wire headers included) therefore stay in
+RAM when the integration opts in. The wire bytes do not change.
+
+| Transfer | Capture sends | Apply accepts |
+|---|---|---|
+| Snapshot <= 4 MiB, `onLocalBuffer` set | RAM buffer | buffer or fd |
+| Snapshot <= 4 MiB, no `onLocalBuffer` | `%TEMP%` fd | buffer or fd |
+| Snapshot > 4 MiB | `%TEMP%` fd | fd only |
+| File archive, any size | `%TEMP%` fd | fd only |
+
+RAM buffers use `SendBufferCallback` and `applyRemoteBuffer`. Files use
+`SendCallback` and `applyRemote`.
+
+- Capture plans the snapshot first (exact size and the 64 MiB DIB drop), then
+  picks the path. Both paths write identical bytes.
+- `SendBufferCallback` returns `true` when the transport took the bytes.
+  `false` or an exception drops that snapshot; the manager does not resend it
+  through the fd path.
+- `applyRemoteBuffer` accepts only format 1 with 32 bytes to 4 MiB. Anything
+  else returns `false` and frees the buffer.
+- Memory and fd transfers share one queue. They keep arrival (FIFO) order and
+  the limit of two waiting transfers.
+- The worker parses a memory snapshot in place. It does not copy payloads
+  before the `HGLOBAL` allocation, and it creates no file.
+- Freshness checks, the commit, and echo suppression are the same code for
+  both paths.
+- File archives (up to 1 GiB) and large snapshots keep `%TEMP%` staging and
+  SHA-256 checks.
+
+## Telemetry
+
+`telemetry()` returns a copy of cumulative counters under a mutex. It is valid
+from any thread, also after `stop()`. Counters cover the manager's lifetime
+across start and stop cycles.
+
+| Field | Meaning |
+|---|---|
+| `captureCount` | Local snapshots and archives handed to the transport |
+| `inMemoryCaptures`, `diskCaptures` | The same, split by path |
+| `applyCount` | Remote transfers committed to the clipboard |
+| `inMemoryApplies`, `diskApplies` | The same, split by path |
+| `lastCaptureUs` | Worker time of the last capture: clone, serialize, hand-off |
+| `lastApplyUs` | Worker time of the last apply: parse, stage, commit |
+| `lastPayloadBytes` | Wire size of the last capture or apply |
+| `bytesSent`, `bytesReceived` | Wire bytes summed over captures and applies |
+
+Durations use `std::chrono::steady_clock` in microseconds. They exclude the
+50 ms debounce and queue wait. A buffer the transport refused, a stale
+capture, and a rejected or superseded remote transfer are not counted.
 
 ## Portable wire format
 
@@ -250,7 +312,8 @@ image codec is needed.
 
 The protocol tests use an isolated clipboard-manager fake. The real Win32
 implementation lives in a separate `test_sunshine_native_clipboard` executable
-to avoid linking both manager implementations into one test binary. Those
+to avoid linking both manager implementations into one test binary. Moonlight
+builds the same core into `native_clipboard_smoke.exe` with MSVC `/W4`. Those
 smoke tests exercise actual clipboard operations and file staging, not fake
 callbacks.
 
@@ -263,6 +326,9 @@ SUNSHINE_NATIVE_WINDOWS_CLIPBOARD_TEST=1 ./test_sunshine_native_clipboard.exe
 
 Without this opt-in, the tests skip before changing clipboard contents. They
 compare captured bytes, represented image/rich formats, and staged file data,
-and check that received content does not produce an outbound echo. They do not
+and check that received content does not produce an outbound echo. The
+in-memory cases point `TMP` and `TEMP` at a missing directory, so any `%TEMP%`
+use would fail. They then check exact wire bytes, the 4 MiB cut-over, FIFO
+order across both paths, and the telemetry counters. They do not
 prove an encrypted live stream, GPU/display arrangement, application-specific
 clipboard behavior, or an end-to-end latency target.

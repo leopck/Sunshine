@@ -6,6 +6,7 @@
 // standard includes
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstring>
 #include <fstream>
 #include <future>
@@ -15,8 +16,18 @@
 
 // lib includes
 #include <boost/endian/arithmetic.hpp>
+#include <enet/time.h>
 #include <openssl/err.h>
 #include <rs.h>
+
+#ifndef _WIN32
+  #include <arpa/inet.h>
+  #include <fcntl.h>
+  #include <netinet/in.h>
+  #include <poll.h>
+  #include <sys/socket.h>
+  #include <unistd.h>
+#endif
 
 // Keep this separate so clang-format preserves the include order.
 #include "compat/moonlight.h"
@@ -394,9 +405,42 @@ namespace stream {
      * @return Network operation status.
      */
     int bind(net::af_e address_family, std::uint16_t port) {
+      close_wake_socket();
       _host = net::host_create(address_family, _addr, port);
+      if (!_host) {
+        return 1;
+      }
 
-      return !(bool) _host;
+      // host_create() initialized the socket library, so the wake socket can be opened now.
+      if (!open_wake_socket()) {
+        BOOST_LOG(warning) << "Control server wake socket unavailable; clipboard sends wait for the next poll interval"sv;
+      }
+      return 0;
+    }
+
+    /**
+     * @brief Close the wake socket; the ENet host member is destroyed after it.
+     */
+    ~control_server_t() {
+      close_wake_socket();
+    }
+
+    /**
+     * @brief Make a blocked iterate() return so the control loop runs again.
+     *
+     * Safe to call from any thread while the server exists. It never touches
+     * ENet; it sends one datagram to the server's loopback wake socket, and
+     * only when no wake is already pending.
+     */
+    void wake() {
+      if (_wake_sock == ENET_SOCKET_NULL) {
+        return;
+      }
+      if (!_wake_pending.exchange(true, std::memory_order_acq_rel)) {
+        const char byte = 0;
+        // A failed send leaves the flag set, so the next iterate() skips its wait.
+        (void) ::send(_wake_sock, &byte, 1, 0);
+      }
     }
 
     // Get session associated with address.
@@ -483,6 +527,147 @@ namespace stream {
 
     ENetAddress _addr;  ///< Local ENet address used by the control channel.
     net::host_t _host;  ///< ENet host object that owns the control socket.
+
+  private:
+    /**
+     * @brief Open a nonblocking UDP socket on 127.0.0.1 that is connected to itself.
+     * @return True when the socket is ready for wake().
+     */
+    bool open_wake_socket() {
+      ENetSocket sock = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+      if (sock == ENET_SOCKET_NULL) {
+        return false;
+      }
+
+      sockaddr_in addr {};
+      addr.sin_family = AF_INET;
+      addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+      addr.sin_port = 0;
+#ifdef _WIN32
+      constexpr auto addr_size = static_cast<int>(sizeof(addr));
+      u_long nonblocking = 1;
+      const bool nonblocking_ok = ioctlsocket(sock, FIONBIO, &nonblocking) == 0;
+#else
+      constexpr auto addr_size = static_cast<socklen_t>(sizeof(addr));
+      const int fd_flags = fcntl(sock, F_GETFL, 0);
+      const bool nonblocking_ok = fd_flags != -1 && fcntl(sock, F_SETFL, fd_flags | O_NONBLOCK) != -1 &&
+                                  fcntl(sock, F_SETFD, FD_CLOEXEC) != -1;
+#endif
+      auto addr_len = addr_size;
+      if (!nonblocking_ok ||
+          ::bind(sock, reinterpret_cast<const sockaddr *>(&addr), addr_size) != 0 ||
+          ::getsockname(sock, reinterpret_cast<sockaddr *>(&addr), &addr_len) != 0 ||
+          ::connect(sock, reinterpret_cast<const sockaddr *>(&addr), addr_size) != 0) {
+        close_socket(sock);
+        return false;
+      }
+
+      _wake_sock = sock;
+      _wake_pending.store(false, std::memory_order_release);
+      return true;
+    }
+
+    /**
+     * @brief Close the wake socket if it is open; wake() becomes a no-op.
+     */
+    void close_wake_socket() {
+      close_socket(_wake_sock);
+      _wake_sock = ENET_SOCKET_NULL;
+    }
+
+    /**
+     * @brief Close a native socket with the platform's close call.
+     *
+     * @param sock Socket to close; ENET_SOCKET_NULL is ignored.
+     */
+    static void close_socket(ENetSocket sock) {
+      if (sock == ENET_SOCKET_NULL) {
+        return;
+      }
+#ifdef _WIN32
+      closesocket(sock);
+#else
+      ::close(sock);
+#endif
+    }
+
+    /**
+     * @brief Clamp a wait so ENet's retransmit and ping timers still fire on time.
+     *
+     * Mirrors the wait ENet computes inside enet_host_service(). Run only on
+     * the control thread.
+     *
+     * @param timeout Longest wait the caller allows.
+     * @return Milliseconds to wait for socket input.
+     */
+    int enet_wait_ms(std::chrono::milliseconds timeout) const {
+      auto wait = static_cast<enet_uint32>(timeout.count());
+      const enet_uint32 now = enet_time_get();
+      for (const ENetPeer *peer = _host->peers; peer < _host->peers + _host->peerCount; ++peer) {
+        if (!ENET_TIME_LESS(peer->nextTimeout, now)) {
+          wait = std::min<enet_uint32>(wait, ENET_TIME_DIFFERENCE(peer->nextTimeout, now) + 1);
+        }
+        if (peer->lastReceiveTime && peer->lastSendTime) {
+          const enet_uint32 since_comm = std::min<enet_uint32>(
+            ENET_TIME_DIFFERENCE(now, peer->lastSendTime),
+            ENET_TIME_DIFFERENCE(now, peer->lastReceiveTime)
+          );
+          if (since_comm >= peer->pingInterval) {
+            return 0;
+          }
+          wait = std::min<enet_uint32>(wait, peer->pingInterval - since_comm);
+        } else {
+          wait = std::min<enet_uint32>(wait, peer->pingInterval);
+        }
+      }
+      return static_cast<int>(wait);
+    }
+
+    /**
+     * @brief Wait until the ENet socket is readable, wake() is called, or the wait ends.
+     *
+     * When a wake is pending or arrives, drains the wake socket and clears the
+     * pending flag before it returns.
+     *
+     * @param timeout Longest wait the caller allows.
+     */
+    void wait_for_input(std::chrono::milliseconds timeout) {
+      bool drain = _wake_pending.load(std::memory_order_acquire);
+      if (!drain) {
+        const int wait_ms = enet_wait_ms(timeout);
+        if (wait_ms > 0) {
+#ifdef _WIN32
+          WSAPOLLFD fds[2] = {};
+          fds[0].fd = _host->socket;
+          fds[0].events = POLLRDNORM;
+          fds[1].fd = _wake_sock;
+          fds[1].events = POLLRDNORM;
+          const int ready = WSAPoll(fds, 2, wait_ms);
+#else
+          pollfd fds[2] = {};
+          fds[0].fd = _host->socket;
+          fds[0].events = POLLIN;
+          fds[1].fd = _wake_sock;
+          fds[1].events = POLLIN;
+          const int ready = ::poll(fds, 2, wait_ms);
+#endif
+          drain = ready > 0 && fds[1].revents != 0;
+        }
+      }
+      if (!drain) {
+        return;
+      }
+
+      char buffer[16];
+      while (::recv(_wake_sock, buffer, static_cast<int>(sizeof(buffer)), 0) > 0) {
+      }
+      // An exchange (not a store) synchronizes with the wake() that set the
+      // flag, so work queued before that wake() is visible to the next pump.
+      _wake_pending.exchange(false, std::memory_order_acq_rel);
+    }
+
+    ENetSocket _wake_sock = ENET_SOCKET_NULL;  ///< Loopback UDP socket that wake() writes to; ENET_SOCKET_NULL when unavailable.
+    std::atomic<bool> _wake_pending {false};  ///< True while a wake datagram is outstanding.
   };
 
   /**
@@ -770,7 +955,18 @@ namespace stream {
 
   void control_server_t::iterate(std::chrono::milliseconds timeout) {
     ENetEvent event;
-    auto res = enet_host_service(_host.get(), &event, (enet_uint32) timeout.count());
+    int res;
+    if (_wake_sock == ENET_SOCKET_NULL) {
+      res = enet_host_service(_host.get(), &event, (enet_uint32) timeout.count());
+    } else {
+      // Handle already-queued events first, then wait on the ENet socket and the
+      // wake socket together, so wake() can cut the wait short without touching ENet.
+      res = enet_host_service(_host.get(), &event, 0);
+      if (res == 0 && timeout.count() > 0) {
+        wait_for_input(timeout);
+        res = enet_host_service(_host.get(), &event, 0);
+      }
+    }
 
     if (res > 0) {
       auto session = get_session(event.peer, event.data);
@@ -1461,7 +1657,7 @@ namespace stream {
         break;
       }
 
-      server->iterate(clipboard_has_pending_output ? 1ms : 150ms);
+      server->iterate(clipboard_has_pending_output ? 0ms : 150ms);
     }
 
     // Let all remaining connections know the server is shutting down
@@ -2473,7 +2669,13 @@ namespace stream {
           session.config.controlProtocolType == 13 &&
           (session.config.encryptionFlagsEnabled & SS_ENC_CONTROL_V2)) {
         session.clipboard = std::make_unique<ProductivityClipboard>();
-        session.clipboard->start();
+        // The clipboard worker calls this after it queues a transfer. The
+        // session holds broadcast_ref until after join() destroys the
+        // clipboard (and its worker), so the control server outlives the
+        // callback.
+        session.clipboard->start([server = &session.broadcast_ref->control_server]() {
+          server->wake();
+        });
       }
 #endif
       BOOST_LOG(debug) << "Expecting incoming session connections from "sv << addr_string;
