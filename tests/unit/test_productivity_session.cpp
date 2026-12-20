@@ -377,7 +377,7 @@ TEST(ProductivityClipboardTests, DeliversMultiWindowPayloadOverFullEnvelopedFram
     if (packetFlags(response) == 4U) {
       ++ack_count;
     }
-    sender.handlePacket(response, [](const std::string_view &) { return 0; });
+    sender.handlePacket(response.substr(4), [](const std::string_view &) { return 0; });
     return 0;
   };
   auto to_receiver = [&](const std::string_view &frame) {

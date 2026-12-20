@@ -78,7 +78,7 @@ public:
     packet.reset();
     error.clear();
     try {
-      if (total > 1024 * 1024) {
+      if (total > 64u * 1024u * 1024u) {
         throw std::runtime_error("unexpectedly large fixture");
       }
       if (_lseeki64(fd, 0, SEEK_SET) != 0) {
@@ -89,7 +89,7 @@ public:
       std::size_t offset = 0;
       while (offset < result.bytes.size()) {
         const auto remaining = result.bytes.size() - offset;
-        const auto count = static_cast<unsigned int>(std::min<std::size_t>(4096, remaining));
+        const auto count = static_cast<unsigned int>(std::min<std::size_t>(65536, remaining));
         const int got = _read(fd, result.bytes.data() + offset, count);
         if (got <= 0) {
           throw std::runtime_error("short clipboard capture read");
