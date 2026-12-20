@@ -3,6 +3,7 @@
  * @brief Import Moonlight's internal C declarations with C++ atomic support and preserve CRT errno values.
  */
 #pragma once
+#include "moonlight_display.h"
 
 // standard includes
 // Load the CRT definitions before saving them, even when this is the first include.
@@ -35,4 +36,18 @@ extern "C" {
   #pragma pop_macro("EWOULDBLOCK")
   #pragma pop_macro("EINTR")
   #pragma pop_macro("EAGAIN")
+#endif
+
+// Productivity protocol extensions are opt-in per streaming session.
+#ifndef LI_FF_CLIPBOARD_V1
+  #define LI_FF_CLIPBOARD_V1 0x04
+#endif
+#ifndef LI_FF_COMBINED_DISPLAY_V1
+  #define LI_FF_COMBINED_DISPLAY_V1 0x08
+#endif
+#ifndef ML_FF_CLIPBOARD_V1
+  #define ML_FF_CLIPBOARD_V1 0x04
+#endif
+#ifndef ML_FF_COMBINED_DISPLAY_V1
+  #define ML_FF_COMBINED_DISPLAY_V1 0x08
 #endif

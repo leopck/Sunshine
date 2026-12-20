@@ -16,6 +16,23 @@ Binaries can be found in the [latest release][latest-release].
 > See [Third Party Packages](third_party_packages.md) for more information.
 > No support will be provided for third party packages!
 
+## Native productivity source integration
+
+The native clipboard and combined-display features in this source tree require
+the matching Moonlight client. They are not enabled by an ordinary release
+Moonlight client, and a stock client does not learn either feature merely by
+connecting to this host. Use the normal [Windows build requirements](building.md)
+including `mingw-w64-${TOOLCHAIN}-cppwinrt`.
+
+After connecting the paired builds, enable **Share clipboard with the host** or
+**Stream all host displays across local displays** in Moonlight. Clipboard sync
+uses encrypted control V2; if the other peer does not support that channel, the
+production clipboard worker is not started. Use an extended Windows desktop for
+combined capture. Single-display capture remains the default.
+
+Protocol details, native limits, and the current verification differences are in
+[the productivity design and verification document](productivity.md).
+
 ## Install
 
 ### Docker

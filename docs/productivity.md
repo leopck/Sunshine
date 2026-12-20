@@ -1,0 +1,146 @@
+# Productivity integration
+
+This source tree implements native clipboard sharing and a single continuous
+multi-display stream. Both features are opt in on the Moonlight client and
+require the matching builds. **A complete Windows build and an end-to-end
+Windows hardware test have not been performed.** This is not yet a validated
+installer.
+
+The clipboard core lives in `src/productivity/clipboard.h` and
+`src/productivity/clipboard.cpp`. Its `Manager` interface and descriptor
+ownership rules are the canonical native contract. Moonlight contains a
+byte-identical copy so that neither application depends on the other's GUI.
+
+## Negotiation and fallbacks
+
+Two feature bits extend the existing Sunshine/Moonlight negotiation:
+
+| Feature | `LI_FF_*` and corresponding Moonlight bit |
+|---|---:|
+| Native clipboard, version 1 | `0x04` |
+| Combined display, version 1 | `0x08` |
+
+A stock peer ignores the new flags. Normal single-display capture remains the
+default. Moonlight advertises clipboard support only when its preference is
+enabled. The clipboard worker requires Sunshine, paired encrypted control V2,
+and the negotiated bit. Without these conditions, the existing single-display
+and UTF-8 text-paste paths remain in use instead.
+
+The control type is `0x5505`. Every message uses the ordinary encrypted control
+V2 envelope. No separate unencrypted clipboard socket is created.
+
+## Clipboard transport
+
+Each cleartext V2 packet has this layout, all little endian:
+
+| Bytes | Contents |
+|---:|---|
+| 0–3 | V2 control type and payload length |
+| 4–5 | Clipboard protocol version, exactly 1 |
+| 6–7 | Flags |
+| 8–11 | Transfer ID |
+| 12–15 | Format ID |
+| 16–23 | Total transfer bytes |
+| 24–31 | Chunk offset |
+| 32 onward | At most 16 KiB of chunk data |
+
+The protocol header is 28 bytes (`2 + 2 + 4 + 4 + 8 + 8`). Full framed packets
+have 32 bytes of header before their chunk data. The encrypted sender derives
+its maximum size and allocation from
+`ProductivityClipboard::MAX_ENVELOPED_FRAME_BYTES`;
+a compile-time assertion ties it to the protocol layout.
+
+Flags are START=1, END=2, ACK=4 and ABORT=8. Transfer IDs are even for host to
+client and odd for client to host. Each side starts its ID at 2 and increments
+by 2, avoiding correlation across reconnects. ACKs are sent every 256 KiB and
+after a complete transfer is queued. In-flight data is limited to 1 MiB.
+Controllers validate sizes, formats, versions, flags, identities, contiguous
+offsets, and exact completion. Invalid input is aborted and discarded without
+application.
+
+Format 1 is a bounded clipboard snapshot. Format 2 is an Explorer file archive.
+Incoming transfers are reassembled in temporary files, not unbounded memory.
+The descriptor is then queued to the Windows clipboard worker. Sender offsets
+and acknowledgements are protected by the sender mutex before network calls.
+Shutdown stops new work before joining the worker.
+
+The native cap is 64 MiB for a whole ordinary snapshot and 1 GiB for a complete
+file archive. Only two complete transfers can wait behind the active one. Raw
+control-layer archive validation allows a larger format for protocol growth, but
+neither native worker promises to stage more than its documented 1 GiB limit.
+
+## Clipboard data coverage
+
+A clipboard capture clones the supported representations present together:
+
+| Representation | Stored form |
+|---|---|
+| Unicode text | Exact UTF-16LE allocation bytes |
+| HTML | Complete registered `CF_HTML` bytes |
+| Rich text | Exact RTF bytes |
+| Bitmap | Packed DIB, without a BMP file header |
+| PNG, JPEG, JFIF | Exact registered image bytes |
+| Explorer files/directories | Validated archive entries and exact file bytes |
+
+Virtual OLE files, shell PIDLs, owner-display data, arbitrary private formats,
+metafiles, and IStorage/OLE object graphs are rejected rather than advertised as
+successfully transferred. Clipboard handles are not portable across PCs.
+
+Archives preserve selected relative paths, read-only state, raw `FILETIME`, and
+exact bytes with SHA-256 verification. They do not preserve ACLs, alternate
+streams, EFS state, and hard-link identity are not preserved. The receiver
+rejects reparse points, devices, and path escapes. It also rejects
+invalid UTF-8, reserved names, and collisions are rejected. Published files are
+below the user's temporary directory and can remain there until superseded.
+
+The Windows clipboard revision is used to suppress only the exact remote echo.
+Equal future user content is still a new revision. Remote data is discarded if
+a newer local revision exists. `GetClipboardData()` can block indefinitely in a
+faulty delayed renderer; the worker protects the streaming threads but cannot
+force a hard timeout without a helper process.
+
+## Combined display
+
+Windows Desktop Duplication captures every attached output with a child VRAM
+capture. A parent D3D11 compositor opens shared textures and copies each output
+into its virtual-desktop coordinates. Every output must provide a real frame
+before the first composed frame. The existing single video encoder consumes
+that composition. One encoder is used, but an additional capture worker and
+shared texture are retained for each output.
+
+Moonlight spans one borderless surface across the local display bounds. Input
+uses the relative mouse mode, including held-button drags across internal
+monitor edges. A saved absolute-mouse preference is not changed.
+
+Overlapping/cloned outputs, non-identity rotation, mixed or changing capture
+formats, geometry changes, and failures to share a texture fail explicitly.
+They are not silent omissions of an output. Single-display mode does not select
+the combined backend.
+
+## What has been checked
+
+- The Moonlight common-c clipboard transport passed its Windows-target syntax
+  check as well. Only existing unused thread-parameter warnings were emitted.
+- Two focused protocol tests passed. One round-trips a 600 KiB plus 37-byte
+  payload over 38 chunks, verifies exact bytes, ACKs and identifiers, and checks
+  the complete frame length. The other rejects an oversized snapshot,
+  discontinuous offsets, an unknown version, and a 27-byte truncated header.
+- The native clipboard manager on both repositories compiled with LLVM-MinGW,
+  `-Wall -Wextra -Werror`. Their source and header files are byte-identical.
+- The client clipboard adapter and Sunshine clipboard transport passed
+  LLVM-MinGW syntax checks with only the logging dependency substituted.
+- A static review checked descriptor handoff, sender acknowledgement locking,
+  callback teardown, and the combined-display initialization path.
+
+These computations and compile checks do not establish Windows UI behavior,
+codec compatibility, D3D11 texture sharing, clipboard application compatibility,
+latency, or throughput. The complete Moonlight Qt translation unit and the
+combined-display translation unit were not built on this Linux workstation.
+The available Qt development headers were absent, and the compatible
+LLVM-MinGW 18 binary requires a newer libstdc++ and GLIBC than available here.
+
+Use the normal Windows toolchains in Moonlight's `README.md` and Sunshine's
+`docs/building.md` to produce the paired builds. Validate both directions of
+clipboard sync, multiple monitors, encrypted/unmodified-peer fallback, a
+disconnect during transfer, and unsupported monitor arrangements before
+regarding the implementation as deployment-ready.
