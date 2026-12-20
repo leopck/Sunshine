@@ -345,3 +345,56 @@ TEST(ProductivityClipboardTests, FlightWindowStopsSpinAndAbortDoesNotCorruptNext
   sender.stop();
   fake_managers.erase(outgoing_manager);
 }
+
+TEST(ProductivityClipboardTests, DeliversMultiWindowPayloadOverFullEnvelopedFrames) {
+  stream::ProductivityClipboard sender;
+  stream::ProductivityClipboard receiver;
+  sender.start();
+  auto *outgoing_manager = last_started_manager;
+  receiver.start();
+  auto *incoming_manager = last_started_manager;
+
+  // 1.5 MiB + 19 bytes exercises multiple flight windows, 256 KiB ACK pacing,
+  // full MAX_ENVELOPED_FRAME_BYTES frames, and Windows %TEMP% reassembly.
+  std::vector<std::uint8_t> payload(1536 * 1024 + 19);
+  for (std::size_t i = 0; i < payload.size(); ++i) {
+    payload[i] = static_cast<std::uint8_t>((i * 73U + 19U) & 0xFFU);
+  }
+  const int source_fd = temporaryDescriptor(payload);
+  ASSERT_GE(source_fd, 0);
+  fake_managers[outgoing_manager].send(1, payload.size(), source_fd);
+
+  std::size_t full_frames = 0;
+  std::size_t ack_count = 0;
+  auto to_sender = [&](const std::string_view &response) {
+    if (packetFlags(response) == 4U) {
+      ++ack_count;
+    }
+    sender.handlePacket(response, [](const std::string_view &) { return 0; });
+    return 0;
+  };
+  auto to_receiver = [&](const std::string_view &frame) {
+    EXPECT_LE(frame.size(), stream::ProductivityClipboard::MAX_ENVELOPED_FRAME_BYTES);
+    if (frame.size() == stream::ProductivityClipboard::MAX_ENVELOPED_FRAME_BYTES) {
+      ++full_frames;
+    }
+    receiver.handlePacket(frame.substr(4), to_sender);
+    return 0;
+  };
+
+  for (int pass = 0; pass < 16 && sender.hasPendingOutput(); ++pass) {
+    sender.pump(to_receiver);
+  }
+
+  EXPECT_FALSE(sender.hasPendingOutput());
+  EXPECT_EQ(full_frames, 96U);
+  EXPECT_GE(ack_count, 6U);
+  EXPECT_EQ(last_received_format, 1U);
+  EXPECT_EQ(last_received_total, payload.size());
+  EXPECT_EQ(last_received_payload, payload);
+
+  sender.stop();
+  receiver.stop();
+  fake_managers.erase(outgoing_manager);
+  fake_managers.erase(incoming_manager);
+}

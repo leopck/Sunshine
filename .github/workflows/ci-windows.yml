@@ -467,6 +467,7 @@ jobs:
       # Only build-* artifacts are published to users. Keep the native
       # MSIs separate from the portable builds and debug symbols.
       - name: Upload MSI for the unified installer
+        if: ${{ !inputs.native_smoke_only }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: msi-${{ matrix.name }}
@@ -487,6 +488,7 @@ jobs:
 
   windows_installer:
     name: Windows installer
+    if: ${{ !inputs.native_smoke_only }}
     needs: build_windows
     permissions:
       contents: read

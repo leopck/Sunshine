@@ -655,6 +655,103 @@ TEST_F(NativeClipboardTest, TrimsPaddedUnicodeWithTrailingGarbage) {
   ASSERT_EQ(entries.size(), 1u);
   EXPECT_EQ(entries.at(1), expected);
 }
+
+TEST_F(NativeClipboardTest, SkipsOversizedSecondaryFormatAndPreservesValidText) {
+  Manager source;
+  Outbox outbound;
+  ASSERT_TRUE(attach(source, outbound));
+  const auto expected = wideBytes(L"Valid text beside 65 MiB DIB");
+  Bytes oversizedDib(65u * 1024u * 1024u, 0x33);
+  {
+    ClipboardGuard clipboard;
+    ASSERT_TRUE(clipboard.open);
+    ASSERT_TRUE(EmptyClipboard());
+    ASSERT_TRUE(setBytes(CF_UNICODETEXT, expected));
+    ASSERT_TRUE(setBytes(CF_DIB, oversizedDib));
+  }
+  const auto packet = outbound.take();
+  ASSERT_TRUE(packet.has_value());
+  ASSERT_EQ(packet->format, productivity::clipboard::kSnapshotFormatId);
+  source.stop();
+
+  const auto entries = decodeSnapshot(packet->bytes);
+  ASSERT_EQ(entries.size(), 1u);
+  EXPECT_EQ(entries.at(1), expected);
+}
+
+TEST_F(NativeClipboardTest, DropsUncompressedDibWhenCombinedWithCompressedPngExceedsCap) {
+  const UINT png = RegisterClipboardFormatW(L"PNG");
+  ASSERT_NE(png, 0u);
+  Manager source;
+  Outbox outbound;
+  ASSERT_TRUE(attach(source, outbound));
+  const auto expectedText = wideBytes(L"Compressed PNG wins over 40 MiB DIB");
+  Bytes largeDib(40u * 1024u * 1024u, 0x22);
+  Bytes largePng(30u * 1024u * 1024u, 0x77);
+  {
+    ClipboardGuard clipboard;
+    ASSERT_TRUE(clipboard.open);
+    ASSERT_TRUE(EmptyClipboard());
+    ASSERT_TRUE(setBytes(CF_UNICODETEXT, expectedText));
+    ASSERT_TRUE(setBytes(CF_DIB, largeDib));
+    ASSERT_TRUE(setBytes(png, largePng));
+  }
+  const auto packet = outbound.take();
+  ASSERT_TRUE(packet.has_value());
+  ASSERT_EQ(packet->format, productivity::clipboard::kSnapshotFormatId);
+  source.stop();
+
+  const auto entries = decodeSnapshot(packet->bytes);
+  ASSERT_EQ(entries.size(), 2u);
+  EXPECT_EQ(entries.at(1), expectedText);
+  EXPECT_EQ(entries.count(4), 0u);
+  EXPECT_EQ(entries.at(5), largePng);
+}
+
+TEST_F(NativeClipboardTest, RoundTripsMultiChunkLargeImageAndText) {
+  const UINT png = RegisterClipboardFormatW(L"PNG");
+  ASSERT_NE(png, 0u);
+  Manager source;
+  Outbox outbound;
+  ASSERT_TRUE(attach(source, outbound));
+  const auto expectedText = wideBytes(L"Large image caption \U0001F680");
+  Bytes largePng(128u * 1024u + 37u);
+  for (std::size_t i = 0; i < largePng.size(); ++i) {
+    largePng[i] = static_cast<std::uint8_t>((i * 31u + 7u) & 0xFFu);
+  }
+  {
+    ClipboardGuard clipboard;
+    ASSERT_TRUE(clipboard.open);
+    ASSERT_TRUE(EmptyClipboard());
+    ASSERT_TRUE(setBytes(CF_UNICODETEXT, expectedText));
+    ASSERT_TRUE(setBytes(png, largePng));
+  }
+  const auto packet = outbound.take();
+  ASSERT_TRUE(packet.has_value());
+  ASSERT_EQ(packet->format, productivity::clipboard::kSnapshotFormatId);
+  source.stop();
+
+  {
+    ClipboardGuard clipboard;
+    ASSERT_TRUE(clipboard.open);
+    ASSERT_TRUE(EmptyClipboard());
+  }
+
+  Manager receiver;
+  Outbox echo;
+  ASSERT_TRUE(attach(receiver, echo));
+  auto received = descriptorFor(
+      std::filesystem::temp_directory_path() / L"sunshine-native-large-png.bin", packet->bytes);
+  ASSERT_TRUE(receiver.applyRemote(packet->format, packet->total, received.release()));
+  ASSERT_TRUE(waitUntil([png, &largePng] {
+    return getBytes(png) == std::optional<Bytes> {largePng};
+  }));
+  EXPECT_EQ(getBytes(CF_UNICODETEXT), std::optional<Bytes> {expectedText});
+  EXPECT_EQ(getBytes(png), std::optional<Bytes> {largePng});
+  std::this_thread::sleep_for(std::chrono::milliseconds(150));
+  EXPECT_FALSE(echo.available());
+  receiver.stop();
+}
 } // namespace
 
 int main(int argc, char **argv) {
