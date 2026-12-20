@@ -73,20 +73,27 @@ namespace {
 
   std::unordered_map<productivity::clipboard::Manager *, FakeManagerState> fake_managers;
   productivity::clipboard::Manager *last_started_manager;
+  std::uint32_t last_received_format = 0;
+  std::uint64_t last_received_total = 0;
   std::vector<std::uint8_t> last_received_payload;
 
   void readIncoming(productivity::clipboard::Manager *, std::uint32_t format,
                     std::uint64_t total, int fd) {
     EXPECT_EQ(format, 1U);
+    last_received_format = format;
+    last_received_total = total;
     last_received_payload.clear();
-    if (total > 1024 * 1024) {
+    if (total > 4U * 1024U * 1024U) {
       closeDescriptor(fd);
       return;
     }
     std::vector<std::uint8_t> data(static_cast<std::size_t>(total));
     ASSERT_EQ(seekDescriptor(fd, 0, SEEK_SET), 0);
-    if (!data.empty()) {
-      ASSERT_EQ(readDescriptor(fd, data.data(), data.size()), static_cast<long long>(data.size()));
+    std::size_t offset = 0;
+    while (offset < data.size()) {
+      const auto got = readDescriptor(fd, data.data() + offset, data.size() - offset);
+      ASSERT_GT(got, 0);
+      offset += static_cast<std::size_t>(got);
     }
     closeDescriptor(fd);
     last_received_payload = std::move(data);
