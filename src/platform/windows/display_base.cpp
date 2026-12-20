@@ -460,7 +460,7 @@ namespace platf::dxgi {
     }
   }
 
-  int display_base_t::init(const ::video::config_t &config, const std::string &display_name) {
+  int display_base_t::init(const ::video::config_t &config, const std::string &display_name, bool ignore_adapter_filter) {
     std::once_flag windows_cpp_once_flag;
 
     std::call_once(windows_cpp_once_flag, []() {
@@ -509,7 +509,7 @@ namespace platf::dxgi {
         DXGI_ADAPTER_DESC1 adapter_desc;
         adapter_tmp->GetDesc1(&adapter_desc);
 
-        if (!adapter_name.empty() && adapter_desc.Description != adapter_name) {
+        if (!ignore_adapter_filter && !adapter_name.empty() && adapter_desc.Description != adapter_name) {
           continue;
         }
 
@@ -1027,6 +1027,20 @@ namespace platf {
    * @param hwdevice_type enables possible use of hardware encoder
    */
   std::shared_ptr<display_t> display(mem_type_e hwdevice_type, const std::string &display_name, const video::config_t &config) {
+    if (display_name == dxgi::display_combined_vram_t::combined_display_name) {
+      if (hwdevice_type != mem_type_e::dxgi) {
+        BOOST_LOG(error) << "Combined capture requires a VRAM encoder; software and RAM capture are not supported"sv;
+        return nullptr;
+      }
+
+      auto disp = std::make_shared<dxgi::display_combined_vram_t>();
+      if (!disp->init(config, display_name)) {
+        return disp;
+      }
+
+      // Never let a combined capture request degrade to a single-output backend.
+      return nullptr;
+    }
     if (config::video.capture == "ddx" || config::video.capture.empty()) {
       if (hwdevice_type == mem_type_e::dxgi) {
         auto disp = std::make_shared<dxgi::display_ddup_vram_t>();
