@@ -129,6 +129,94 @@ private:
   std::string error;
 };
 
+// Receives snapshots from the in-memory SendBufferCallback path.
+class BufferOutbox {
+public:
+  bool capture(std::uint32_t format, Bytes &&bytes) {
+    std::lock_guard lock {mutex};
+    const auto total = static_cast<std::uint64_t>(bytes.size());
+    packet = Packet {format, total, std::move(bytes)};
+    ++count;
+    ready = true;
+    condition.notify_one();
+    return true;
+  }
+
+  std::optional<Packet> take() {
+    std::unique_lock lock {mutex};
+    if (!condition.wait_for(lock, std::chrono::seconds(10), [this] { return ready; })) {
+      throw std::runtime_error("in-memory clipboard capture timed out");
+    }
+    ready = false;
+    return std::move(packet);
+  }
+
+  bool available() {
+    std::lock_guard lock {mutex};
+    return ready;
+  }
+
+  std::size_t captures() {
+    std::lock_guard lock {mutex};
+    return count;
+  }
+
+private:
+  std::mutex mutex;
+  std::condition_variable condition;
+  bool ready {false};
+  std::size_t count {0};
+  std::optional<Packet> packet;
+};
+
+std::optional<std::wstring> environmentValue(const wchar_t *name) {
+  const DWORD size = GetEnvironmentVariableW(name, nullptr, 0);
+  if (size == 0) {
+    return std::nullopt;
+  }
+  std::wstring value(size, L'\0');
+  const DWORD written = GetEnvironmentVariableW(name, value.data(), size);
+  value.resize(written);
+  return value;
+}
+
+// Points TMP and TEMP at a missing directory, so any %TEMP% staging fails.
+class MissingTempDirectory {
+public:
+  MissingTempDirectory():
+      path {std::filesystem::temp_directory_path() /
+            (L"sunshine-no-temp-" + std::to_wstring(GetCurrentProcessId()) + L"-missing")},
+      savedTmp {environmentValue(L"TMP")},
+      savedTemp {environmentValue(L"TEMP")} {
+    std::error_code ignored;
+    std::filesystem::remove_all(path, ignored);
+    SetEnvironmentVariableW(L"TMP", path.c_str());
+    SetEnvironmentVariableW(L"TEMP", path.c_str());
+  }
+
+  ~MissingTempDirectory() {
+    SetEnvironmentVariableW(L"TMP", savedTmp ? savedTmp->c_str() : nullptr);
+    SetEnvironmentVariableW(L"TEMP", savedTemp ? savedTemp->c_str() : nullptr);
+  }
+
+  MissingTempDirectory(const MissingTempDirectory &) = delete;
+  MissingTempDirectory &operator=(const MissingTempDirectory &) = delete;
+
+  bool active() const {
+    wchar_t buffer[MAX_PATH + 1] {};
+    const DWORD length = GetTempPathW(MAX_PATH + 1, buffer);
+    const std::wstring expected = path.wstring();
+    return length != 0 && std::wstring(buffer, length).rfind(expected, 0) == 0 &&
+           GetFileAttributesW(expected.c_str()) == INVALID_FILE_ATTRIBUTES;
+  }
+
+  std::filesystem::path path;
+
+private:
+  std::optional<std::wstring> savedTmp;
+  std::optional<std::wstring> savedTemp;
+};
+
 class Workspace {
 public:
   Workspace() {
@@ -198,6 +286,26 @@ bool attach(Manager &manager, Outbox &outbox) {
     std::cerr << "Clipboard startup failed at " << stage
               << " (native error " << nativeError << ")\n";
   });
+}
+
+bool attachWithBuffer(Manager &manager, Outbox &outbox, BufferOutbox &buffers) {
+  logClipboardSequence("Before desktop synchronization");
+  if (!logClipboardOpen("Before desktop synchronization")) {
+    return false;
+  }
+  return manager.start(
+    [&outbox](std::uint32_t format, std::uint64_t total, int fd) {
+      outbox.capture(format, total, fd);
+    },
+    syncDesktop,
+    [](const char *stage, std::uint32_t nativeError) {
+      std::cerr << "Clipboard startup failed at " << stage
+                << " (native error " << nativeError << ")\n";
+    },
+    [&buffers](std::uint32_t format, Bytes &&bytes) {
+      return buffers.capture(format, std::move(bytes));
+    }
+  );
 }
 
 class ClipboardGuard {
@@ -281,6 +389,26 @@ Value readLittle(const Bytes &bytes, std::size_t offset) {
 std::uint16_t read16(const Bytes &bytes, std::size_t offset) {
   return static_cast<std::uint16_t>(bytes[offset]) |
          static_cast<std::uint16_t>(bytes[offset + 1] << 8);
+}
+
+// Builds a format-1 snapshot from (kind, data) records in the given order.
+Bytes snapshotWire(const std::vector<std::pair<std::uint32_t, Bytes>> &records) {
+  std::uint64_t total = 32;
+  for (const auto &record : records) {
+    total += 16 + record.second.size();
+  }
+  Bytes wire {'P', 'C', 'B', 'B', 1, 0, 1, 0};
+  append32(wire, 32);
+  append32(wire, static_cast<std::uint32_t>(records.size()));
+  append64(wire, total);
+  append64(wire, 0);
+  for (const auto &[kind, data] : records) {
+    append32(wire, kind);
+    append32(wire, 0);
+    append64(wire, static_cast<std::uint64_t>(data.size()));
+    wire.insert(wire.end(), data.begin(), data.end());
+  }
+  return wire;
 }
 
 std::map<std::uint32_t, Bytes> decodeSnapshot(const Bytes &bytes) {
@@ -751,6 +879,150 @@ TEST_F(NativeClipboardTest, RoundTripsMultiChunkLargeImageAndText) {
   std::this_thread::sleep_for(std::chrono::milliseconds(150));
   EXPECT_FALSE(echo.available());
   receiver.stop();
+}
+
+TEST_F(NativeClipboardTest, InMemorySnapshotRoundTripsWithoutTempFiles) {
+  const UINT png = RegisterClipboardFormatW(L"PNG");
+  ASSERT_NE(png, 0u);
+  const auto text = wideBytes(L"In-memory fast path \u03bb\U0001F680");
+  Bytes image(256u * 1024u + 11u);
+  for (std::size_t i = 0; i < image.size(); ++i) {
+    image[i] = static_cast<std::uint8_t>((i * 13u + 5u) & 0xFFu);
+  }
+  const auto expectedWire = snapshotWire({{1, text}, {5, image}});
+  ASSERT_LE(expectedWire.size(), productivity::clipboard::kInMemoryStagingMaxBytes);
+
+  // Any %TEMP% file creation fails from here on, so success proves RAM only.
+  MissingTempDirectory noTemp;
+  ASSERT_TRUE(noTemp.active());
+
+  Manager source;
+  Outbox outbound;
+  BufferOutbox outboundBuffers;
+  ASSERT_TRUE(attachWithBuffer(source, outbound, outboundBuffers));
+  {
+    ClipboardGuard clipboard;
+    ASSERT_TRUE(clipboard.open);
+    ASSERT_TRUE(EmptyClipboard());
+    ASSERT_TRUE(setBytes(CF_UNICODETEXT, text));
+    ASSERT_TRUE(setBytes(png, image));
+  }
+  const auto packet = outboundBuffers.take();
+  ASSERT_TRUE(packet.has_value());
+  ASSERT_EQ(packet->format, productivity::clipboard::kSnapshotFormatId);
+  EXPECT_EQ(packet->bytes, expectedWire);
+  source.stop();
+  EXPECT_FALSE(outbound.available());
+
+  const auto sent = source.telemetry();
+  EXPECT_EQ(sent.captureCount, 1u);
+  EXPECT_GE(sent.inMemoryCaptures, 1u);
+  EXPECT_EQ(sent.diskCaptures, 0u);
+  EXPECT_EQ(sent.bytesSent, expectedWire.size());
+  EXPECT_EQ(sent.lastPayloadBytes, expectedWire.size());
+  EXPECT_EQ(sent.applyCount, 0u);
+  ASSERT_TRUE(clearClipboard());
+
+  Manager receiver;
+  Outbox echo;
+  BufferOutbox echoBuffers;
+  ASSERT_TRUE(attachWithBuffer(receiver, echo, echoBuffers));
+  ASSERT_TRUE(receiver.applyRemoteBuffer(productivity::clipboard::kSnapshotFormatId, packet->bytes));
+  ASSERT_TRUE(waitUntil([png, &image] {
+    return getBytes(png) == std::optional<Bytes> {image};
+  }));
+  EXPECT_EQ(getBytes(CF_UNICODETEXT), std::optional<Bytes> {text});
+  EXPECT_EQ(getBytes(png), std::optional<Bytes> {image});
+  std::this_thread::sleep_for(std::chrono::milliseconds(150));
+  EXPECT_FALSE(echo.available());
+  EXPECT_FALSE(echoBuffers.available());
+  receiver.stop();
+
+  const auto received = receiver.telemetry();
+  EXPECT_EQ(received.applyCount, 1u);
+  EXPECT_GE(received.inMemoryApplies, 1u);
+  EXPECT_EQ(received.diskApplies, 0u);
+  EXPECT_EQ(received.bytesReceived, expectedWire.size());
+  EXPECT_EQ(received.captureCount, 0u);
+  EXPECT_EQ(received.bytesSent, 0u);
+}
+
+TEST_F(NativeClipboardTest, SnapshotAboveInMemoryLimitUsesTempFile) {
+  const UINT png = RegisterClipboardFormatW(L"PNG");
+  ASSERT_NE(png, 0u);
+  const auto text = wideBytes(L"Five MiB image");
+  const Bytes image(5u * 1024u * 1024u, 0x5A);
+  const auto expectedWire = snapshotWire({{1, text}, {5, image}});
+  ASSERT_GT(expectedWire.size(), productivity::clipboard::kInMemoryStagingMaxBytes);
+
+  Manager source;
+  Outbox outbound;
+  BufferOutbox outboundBuffers;
+  ASSERT_TRUE(attachWithBuffer(source, outbound, outboundBuffers));
+  {
+    ClipboardGuard clipboard;
+    ASSERT_TRUE(clipboard.open);
+    ASSERT_TRUE(EmptyClipboard());
+    ASSERT_TRUE(setBytes(CF_UNICODETEXT, text));
+    ASSERT_TRUE(setBytes(png, image));
+  }
+  const auto packet = outbound.take();
+  ASSERT_TRUE(packet.has_value());
+  ASSERT_EQ(packet->format, productivity::clipboard::kSnapshotFormatId);
+  EXPECT_EQ(packet->bytes, expectedWire);
+  source.stop();
+  EXPECT_EQ(outboundBuffers.captures(), 0u);
+
+  const auto sent = source.telemetry();
+  EXPECT_EQ(sent.captureCount, 1u);
+  EXPECT_EQ(sent.inMemoryCaptures, 0u);
+  EXPECT_EQ(sent.diskCaptures, 1u);
+  EXPECT_EQ(sent.bytesSent, expectedWire.size());
+  ASSERT_TRUE(clearClipboard());
+
+  Manager receiver;
+  Outbox echo;
+  ASSERT_TRUE(attach(receiver, echo));
+  EXPECT_FALSE(receiver.applyRemoteBuffer(productivity::clipboard::kSnapshotFormatId, packet->bytes));
+  const auto small = snapshotWire({{1, text}});
+  EXPECT_FALSE(receiver.applyRemoteBuffer(productivity::clipboard::kFileArchiveFormatId, small));
+  EXPECT_FALSE(receiver.applyRemoteBuffer(productivity::clipboard::kSnapshotFormatId, Bytes(small.begin(), small.begin() + 31)));
+  std::this_thread::sleep_for(std::chrono::milliseconds(150));
+  EXPECT_FALSE(getBytes(CF_UNICODETEXT).has_value());
+  receiver.stop();
+  EXPECT_EQ(receiver.telemetry().applyCount, 0u);
+  EXPECT_FALSE(echo.available());
+}
+
+TEST_F(NativeClipboardTest, DiskAndMemoryTransfersApplyInArrivalOrder) {
+  ASSERT_TRUE(clearClipboard());
+  const auto first = wideBytes(L"First, through a file");
+  const auto second = wideBytes(L"Second, through memory");
+  const auto firstWire = snapshotWire({{1, first}});
+  const auto secondWire = snapshotWire({{1, second}});
+
+  Manager receiver;
+  Outbox echo;
+  BufferOutbox echoBuffers;
+  ASSERT_TRUE(attachWithBuffer(receiver, echo, echoBuffers));
+  auto fd = descriptorFor(
+      std::filesystem::temp_directory_path() / L"sunshine-native-fifo-first.bin", firstWire);
+  ASSERT_TRUE(receiver.applyRemote(productivity::clipboard::kSnapshotFormatId,
+                                   firstWire.size(), fd.release()));
+  ASSERT_TRUE(receiver.applyRemoteBuffer(productivity::clipboard::kSnapshotFormatId, secondWire));
+  ASSERT_TRUE(waitUntil([&receiver] { return receiver.telemetry().applyCount == 2; }));
+  EXPECT_EQ(getBytes(CF_UNICODETEXT), std::optional<Bytes> {second});
+  std::this_thread::sleep_for(std::chrono::milliseconds(150));
+  EXPECT_FALSE(echo.available());
+  EXPECT_FALSE(echoBuffers.available());
+  receiver.stop();
+
+  const auto received = receiver.telemetry();
+  EXPECT_EQ(received.diskApplies, 1u);
+  EXPECT_EQ(received.inMemoryApplies, 1u);
+  EXPECT_EQ(received.bytesReceived, firstWire.size() + secondWire.size());
+  EXPECT_EQ(received.lastPayloadBytes, secondWire.size());
+  EXPECT_EQ(received.captureCount, 0u);
 }
 } // namespace
 

@@ -102,6 +102,7 @@ jobs:
           dependencies=(
             "git"
             "mingw-w64-${TOOLCHAIN}-boost"
+            "mingw-w64-${TOOLCHAIN}-ccache"
             "mingw-w64-${TOOLCHAIN}-cmake"
             "mingw-w64-${TOOLCHAIN}-cppwinrt"
             "mingw-w64-${TOOLCHAIN}-curl-winssl"
@@ -202,12 +203,22 @@ jobs:
           # uv.lock pins external artifacts; the reviewed local lizardbyte-common build hook is required.
           uv sync "${uv_sync_args[@]}"  # NOSONAR(githubactions:S8541, githubactions:S8544)
 
+      - name: Cache compiler artifacts
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}/.ccache
+          key: ${{ matrix.name }}-ccache-${{ github.sha }}
+          restore-keys: ${{ matrix.name }}-ccache-
+
       - name: Build Windows
         shell: msys2 {0}
         env:
           # MSYSTEM is a built-in environment variable of MSYS2.
           # Do not use this environment variable name.
           MATRIX_MSYSTEM: ${{ matrix.msystem }}
+          CCACHE_DIR: ${{ github.workspace }}/.ccache
+          CCACHE_MAXSIZE: 2G
+          CCACHE_COMPRESS: '1'
           BRANCH: ${{ github.head_ref || github.ref_name }}
           BUILD_VERSION: ${{ inputs.release_version }}
           COMMIT: ${{ inputs.release_commit }}
@@ -223,6 +234,8 @@ jobs:
             -S . \
             -DBUILD_WERROR=ON \
             -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DSUNSHINE_ASSETS_DIR=assets \
             -DSUNSHINE_PUBLISHER_NAME="LizardByte" \
             -DSUNSHINE_PUBLISHER_WEBSITE="https://app.lizardbyte.dev" \
@@ -233,6 +246,7 @@ jobs:
           else
             ninja -C build
           fi
+          ccache -s
           echo "::remove-matcher owner=gcc::"
 
       - name: Check Windows linkage
@@ -322,7 +336,7 @@ jobs:
           signing-account-name: ${{ inputs.azure_signing_account }}
 
       - name: Package Windows
-        if: ${{ !inputs.native_smoke_only }}
+        if: ${{ ! inputs.native_smoke_only }}
         shell: msys2 {0}
         env:
           SIGNED_EXECUTABLES: ${{ steps.sign-executables.outcome == 'success' }}
@@ -374,7 +388,7 @@ jobs:
         run: cat ./build/cpack_artifacts/_CPack_Packages/win64/WIX/wix.log || true
 
       - name: Initialize tray icon
-        if: ${{ !inputs.native_smoke_only }}
+        if: ${{ ! inputs.native_smoke_only }}
         working-directory: build/tests
         env:
           SUNSHINE_CONFIGURE_TRAY_ICONS: '1'
@@ -384,7 +398,7 @@ jobs:
           --gtest_filter=SystemTrayTest.InitializesTrayForWorkflowConfiguration
 
       - name: Configure Windows tray screenshots
-        if: ${{ !inputs.native_smoke_only }}
+        if: ${{ ! inputs.native_smoke_only }}
         uses: LizardByte/tray/.github/actions/configure-windows-tray-screenshots@master
 
       - name: Run tests
@@ -450,7 +464,7 @@ jobs:
           if-no-files-found: warn
 
       - name: Package Windows Debug Info
-        if: ${{ !inputs.native_smoke_only }}
+        if: ${{ ! inputs.native_smoke_only }}
         shell: pwsh
         working-directory: build
         run: |
@@ -467,7 +481,7 @@ jobs:
       # Only build-* artifacts are published to users. Keep the native
       # MSIs separate from the portable builds and debug symbols.
       - name: Upload MSI for the unified installer
-        if: ${{ !inputs.native_smoke_only }}
+        if: ${{ ! inputs.native_smoke_only }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: msi-${{ matrix.name }}
@@ -488,7 +502,7 @@ jobs:
 
   windows_installer:
     name: Windows installer
-    if: ${{ !inputs.native_smoke_only }}
+    if: ${{ ! inputs.native_smoke_only }}
     needs: build_windows
     permissions:
       contents: read

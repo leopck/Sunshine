@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <cstring>
 #include <functional>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -69,6 +70,7 @@ void closeDescriptor(int fd) {
 namespace {
   struct FakeManagerState {
     productivity::clipboard::SendCallback send;
+    productivity::clipboard::SendBufferCallback send_buffer;
   };
 
   std::unordered_map<productivity::clipboard::Manager *, FakeManagerState> fake_managers;
@@ -76,14 +78,17 @@ namespace {
   std::uint32_t last_received_format = 0;
   std::uint64_t last_received_total = 0;
   std::vector<std::uint8_t> last_received_payload;
+  std::size_t descriptor_applies = 0;
+  std::size_t buffer_applies = 0;
 
   void readIncoming(productivity::clipboard::Manager *, std::uint32_t format,
                     std::uint64_t total, int fd) {
     EXPECT_EQ(format, 1U);
+    ++descriptor_applies;
     last_received_format = format;
     last_received_total = total;
     last_received_payload.clear();
-    if (total > 4U * 1024U * 1024U) {
+    if (total > productivity::clipboard::kMaxSnapshotBytes) {
       closeDescriptor(fd);
       return;
     }
@@ -110,14 +115,16 @@ namespace productivity::clipboard {
   }
 
   bool Manager::start(SendCallback send, DesktopSyncCallback,
-                      StartDiagnosticCallback) {
+                      StartDiagnosticCallback, SendBufferCallback send_buffer) {
     fake_managers[this].send = std::move(send);
+    fake_managers[this].send_buffer = std::move(send_buffer);
     last_started_manager = this;
     return true;
   }
 
   void Manager::stop() noexcept {
     fake_managers[this].send = nullptr;
+    fake_managers[this].send_buffer = nullptr;
   }
 
   bool Manager::running() const noexcept {
@@ -128,6 +135,20 @@ namespace productivity::clipboard {
   bool Manager::applyRemote(std::uint32_t formatId, std::uint64_t totalBytes, int fd) {
     readIncoming(this, formatId, totalBytes, fd);
     return true;
+  }
+
+  bool Manager::applyRemoteBuffer(std::uint32_t format, std::vector<std::uint8_t> bytes) {
+    EXPECT_EQ(format, kSnapshotFormatId);
+    EXPECT_LE(bytes.size(), kInMemoryStagingMaxBytes);
+    ++buffer_applies;
+    last_received_format = format;
+    last_received_total = bytes.size();
+    last_received_payload = std::move(bytes);
+    return true;
+  }
+
+  Telemetry Manager::telemetry() const {
+    return {};
   }
 }
 
@@ -177,6 +198,68 @@ namespace {
            (static_cast<std::uint32_t>(static_cast<std::uint8_t>(payload[11])) << 24);
   }
 
+  std::string_view view(const std::vector<std::uint8_t> &bytes) {
+    return {reinterpret_cast<const char *>(bytes.data()), bytes.size()};
+  }
+
+  std::vector<std::uint8_t> patternPayload(std::size_t size, unsigned seed) {
+    std::vector<std::uint8_t> bytes(size);
+    for (std::size_t index = 0; index < size; ++index) {
+      bytes[index] = static_cast<std::uint8_t>((index * 131U + index / 509U + seed) & 0xFFU);
+    }
+    return bytes;
+  }
+
+  /**
+   * Connects a sender to a receiver through synchronous callbacks, records the
+   * forward frames, and counts receiver replies that are not ACKs.
+   */
+  class Link {
+  public:
+    Link(stream::ProductivityClipboard &sender, stream::ProductivityClipboard &receiver):
+        sender_ {sender},
+        receiver_ {receiver} {
+      to_sender_ = [this](const std::string_view &response) {
+        if (packetFlags(response) != 4U) {
+          ++rejections;
+        }
+        sender_.handlePacket(response.substr(4), [](const std::string_view &) {
+          return 0;
+        });
+        return 0;
+      };
+      to_receiver_ = [this](const std::string_view &frame) {
+        EXPECT_LE(frame.size(), stream::ProductivityClipboard::MAX_ENVELOPED_FRAME_BYTES);
+        frames.emplace_back(frame.begin(), frame.end());
+        receiver_.handlePacket(frame.substr(4), to_sender_);
+        return 0;
+      };
+    }
+
+    Link(const Link &) = delete;
+    Link &operator=(const Link &) = delete;
+
+    /// Pump until the sender has no sendable output; return the frames sent by each pass.
+    std::vector<std::size_t> drain(std::size_t max_passes) {
+      std::vector<std::size_t> per_pass;
+      while (sender_.hasPendingOutput() && per_pass.size() < max_passes) {
+        const auto before = frames.size();
+        sender_.pump(to_receiver_);
+        per_pass.push_back(frames.size() - before);
+      }
+      return per_pass;
+    }
+
+    std::vector<std::vector<std::uint8_t>> frames;
+    std::size_t rejections = 0;
+
+  private:
+    stream::ProductivityClipboard &sender_;
+    stream::ProductivityClipboard &receiver_;
+    stream::ProductivityClipboard::send_fn_t to_sender_;
+    stream::ProductivityClipboard::send_fn_t to_receiver_;
+  };
+
   int temporaryDescriptor(const std::vector<std::uint8_t> &bytes) {
     FILE *file = std::tmpfile();
     EXPECT_NE(file, nullptr);
@@ -225,7 +308,9 @@ TEST(ProductivityClipboardTests, DeliversMultiChunkPayloadWithAcksAndEvenHostId)
   const int fd = temporaryDescriptor(source);
   ASSERT_GE(fd, 0);
   fake_managers[outgoing_manager].send(1, source.size(), fd);
-  sender.pump(to_receiver);
+  for (int pass = 0; pass < 64 && sender.hasPendingOutput(); ++pass) {
+    sender.pump(to_receiver);
+  }
 
   EXPECT_FALSE(wire_frames.empty());
   for (std::size_t index = 0; index < wire_frames.size(); ++index) {
@@ -311,14 +396,17 @@ TEST(ProductivityClipboardTests, FlightWindowStopsSpinAndAbortDoesNotCorruptNext
 
   std::size_t frames_sent = 0;
   std::uint32_t first_id = 0;
-  sender.pump([&](const std::string_view &payload) {
+  const stream::ProductivityClipboard::send_fn_t count_frames = [&](const std::string_view &payload) {
     EXPECT_LE(payload.size(), stream::ProductivityClipboard::MAX_ENVELOPED_FRAME_BYTES);
     if (frames_sent == 0) {
       first_id = packetId(payload);
     }
     ++frames_sent;
     return 0;
-  });
+  };
+  for (int pass = 0; pass < 128 && sender.hasPendingOutput(); ++pass) {
+    sender.pump(count_frames);
+  }
   // Exactly 1 MiB (64 x 16 KiB) sent, now flight window is full so hasPendingOutput must be false.
   EXPECT_EQ(frames_sent, 64U);
   EXPECT_FALSE(sender.hasPendingOutput());
@@ -362,7 +450,7 @@ TEST(ProductivityClipboardTests, DeliversMultiWindowPayloadOverFullEnvelopedFram
   auto *incoming_manager = last_started_manager;
 
   // 1.5 MiB + 19 bytes exercises multiple flight windows, 256 KiB ACK pacing,
-  // full MAX_ENVELOPED_FRAME_BYTES frames, and Windows %TEMP% reassembly.
+  // full MAX_ENVELOPED_FRAME_BYTES frames, and in-memory reassembly.
   std::vector<std::uint8_t> payload(1536 * 1024 + 19);
   for (std::size_t i = 0; i < payload.size(); ++i) {
     payload[i] = static_cast<std::uint8_t>((i * 73U + 19U) & 0xFFU);
@@ -389,7 +477,7 @@ TEST(ProductivityClipboardTests, DeliversMultiWindowPayloadOverFullEnvelopedFram
     return 0;
   };
 
-  for (int pass = 0; pass < 16 && sender.hasPendingOutput(); ++pass) {
+  for (int pass = 0; pass < 128 && sender.hasPendingOutput(); ++pass) {
     sender.pump(to_receiver);
   }
 
@@ -404,4 +492,211 @@ TEST(ProductivityClipboardTests, DeliversMultiWindowPayloadOverFullEnvelopedFram
   receiver.stop();
   fake_managers.erase(outgoing_manager);
   fake_managers.erase(incoming_manager);
+}
+
+TEST(ProductivityClipboardTests, PumpSendsAtMostSixChunksPerPass) {
+  stream::ProductivityClipboard sender;
+  stream::ProductivityClipboard receiver;
+  sender.start();
+  auto *outgoing_manager = last_started_manager;
+  receiver.start();
+  auto *incoming_manager = last_started_manager;
+  Link link {sender, receiver};
+
+  // 320 KiB is 20 chunks: three full passes and a final pass of two.
+  const auto payload = patternPayload(320 * 1024, 7);
+  const int fd = temporaryDescriptor(payload);
+  ASSERT_GE(fd, 0);
+  fake_managers[outgoing_manager].send(1, payload.size(), fd);
+
+  const auto per_pass = link.drain(64);
+  EXPECT_EQ(per_pass, (std::vector<std::size_t> {6, 6, 6, 2}));
+  EXPECT_FALSE(sender.hasPendingOutput());
+  EXPECT_EQ(link.rejections, 0U);
+  ASSERT_EQ(link.frames.size(), 20U);
+  EXPECT_EQ(packetFlags(view(link.frames.front())), 1U);
+  EXPECT_EQ(packetFlags(view(link.frames.back())), 2U);
+  EXPECT_EQ(last_received_payload, payload);
+
+  sender.stop();
+  receiver.stop();
+  fake_managers.erase(outgoing_manager);
+  fake_managers.erase(incoming_manager);
+}
+
+TEST(ProductivityClipboardTests, InMemorySendProducesSameFramesAsDescriptorSend) {
+  stream::ProductivityClipboard sender;
+  stream::ProductivityClipboard receiver;
+  sender.start();
+  auto *outgoing_manager = last_started_manager;
+  receiver.start();
+  auto *incoming_manager = last_started_manager;
+  Link link {sender, receiver};
+
+  const auto payload = patternPayload(40 * 1024 + 5, 3);
+  const int fd = temporaryDescriptor(payload);
+  ASSERT_GE(fd, 0);
+  fake_managers[outgoing_manager].send(1, payload.size(), fd);
+  link.drain(64);
+  auto descriptor_frames = std::move(link.frames);
+  link.frames.clear();
+
+  ASSERT_TRUE(fake_managers[outgoing_manager].send_buffer(1, std::vector<std::uint8_t>(payload)));
+  link.drain(64);
+  auto buffer_frames = std::move(link.frames);
+
+  // Only the transfer id (payload bytes 8-11 after the 4-byte envelope) may differ.
+  ASSERT_EQ(descriptor_frames.size(), 3U);
+  ASSERT_EQ(buffer_frames.size(), descriptor_frames.size());
+  for (std::size_t index = 0; index < buffer_frames.size(); ++index) {
+    EXPECT_EQ(packetId(view(descriptor_frames[index])), 2U);
+    EXPECT_EQ(packetId(view(buffer_frames[index])), 4U);
+    std::fill(descriptor_frames[index].begin() + 8, descriptor_frames[index].begin() + 12, 0);
+    std::fill(buffer_frames[index].begin() + 8, buffer_frames[index].begin() + 12, 0);
+    EXPECT_EQ(buffer_frames[index], descriptor_frames[index]) << "Frame " << index << " differs";
+  }
+  EXPECT_EQ(link.rejections, 0U);
+
+  sender.stop();
+  receiver.stop();
+  fake_managers.erase(outgoing_manager);
+  fake_managers.erase(incoming_manager);
+}
+
+TEST(ProductivityClipboardTests, StagesSnapshotsUpToFourMebibytesInMemory) {
+  constexpr std::size_t staging_limit = productivity::clipboard::kInMemoryStagingMaxBytes;
+  stream::ProductivityClipboard sender;
+  stream::ProductivityClipboard receiver;
+  sender.start();
+  auto *outgoing_manager = last_started_manager;
+  receiver.start();
+  auto *incoming_manager = last_started_manager;
+  Link link {sender, receiver};
+  descriptor_applies = 0;
+  buffer_applies = 0;
+
+  // In-memory send, larger than one flight window, reassembled in RAM.
+  const auto small = patternPayload(1024 * 1024 + 123, 11);
+  ASSERT_TRUE(fake_managers[outgoing_manager].send_buffer(1, std::vector<std::uint8_t>(small)));
+  link.drain(1024);
+  EXPECT_FALSE(sender.hasPendingOutput());
+  EXPECT_EQ(buffer_applies, 1U);
+  EXPECT_EQ(descriptor_applies, 0U);
+  EXPECT_EQ(last_received_payload, small);
+  {
+    const auto sent = sender.telemetry();
+    const auto received = receiver.telemetry();
+    EXPECT_EQ(sent.transfers_sent, 1U);
+    EXPECT_EQ(sent.in_memory_sent, 1U);
+    EXPECT_EQ(sent.disk_sent, 0U);
+    EXPECT_EQ(received.transfers_received, 1U);
+    EXPECT_EQ(received.in_memory_received, 1U);
+    EXPECT_EQ(received.disk_received, 0U);
+  }
+
+  // Exactly at the limit: descriptor send, RAM reassembly.
+  const auto at_limit = patternPayload(staging_limit, 13);
+  int fd = temporaryDescriptor(at_limit);
+  ASSERT_GE(fd, 0);
+  fake_managers[outgoing_manager].send(1, at_limit.size(), fd);
+  link.drain(1024);
+  EXPECT_EQ(buffer_applies, 2U);
+  EXPECT_EQ(descriptor_applies, 0U);
+  EXPECT_EQ(last_received_payload, at_limit);
+
+  // One byte over: the receiver falls back to a temporary file.
+  const auto over_limit = patternPayload(staging_limit + 1, 17);
+  fd = temporaryDescriptor(over_limit);
+  ASSERT_GE(fd, 0);
+  fake_managers[outgoing_manager].send(1, over_limit.size(), fd);
+  link.drain(1024);
+  EXPECT_EQ(buffer_applies, 2U);
+  EXPECT_EQ(descriptor_applies, 1U);
+  EXPECT_EQ(last_received_total, over_limit.size());
+  EXPECT_EQ(last_received_payload, over_limit);
+  EXPECT_EQ(link.rejections, 0U);
+  {
+    const auto sent = sender.telemetry();
+    const auto received = receiver.telemetry();
+    EXPECT_EQ(sent.transfers_sent, 3U);
+    EXPECT_EQ(sent.in_memory_sent, 1U);
+    EXPECT_EQ(sent.disk_sent, 2U);
+    EXPECT_EQ(received.transfers_received, 3U);
+    EXPECT_EQ(received.in_memory_received, 2U);
+    EXPECT_EQ(received.disk_received, 1U);
+  }
+
+  // The in-memory send path refuses payloads it must not stage.
+  EXPECT_FALSE(fake_managers[outgoing_manager].send_buffer(1, std::vector<std::uint8_t>(staging_limit + 1)));
+  EXPECT_FALSE(fake_managers[outgoing_manager].send_buffer(2, std::vector<std::uint8_t>(16)));
+  EXPECT_FALSE(sender.hasPendingOutput());
+
+  sender.stop();
+  receiver.stop();
+  fake_managers.erase(outgoing_manager);
+  fake_managers.erase(incoming_manager);
+}
+
+TEST(ProductivityClipboardTests, WakesOnEnqueueAndCountsPassesChunksAndStalls) {
+  stream::ProductivityClipboard sender;
+  int wakes = 0;
+  sender.start([&wakes]() {
+    ++wakes;
+  });
+  auto *outgoing_manager = last_started_manager;
+  const stream::ProductivityClipboard::send_fn_t discard = [](const std::string_view &) {
+    return 0;
+  };
+
+  // An idle pump is not a pass.
+  sender.pump(discard);
+  EXPECT_EQ(sender.telemetry().pump_passes, 0U);
+
+  const std::vector<std::uint8_t> large(1536 * 1024, 0x5A);
+  const int fd = temporaryDescriptor(large);
+  ASSERT_GE(fd, 0);
+  fake_managers[outgoing_manager].send(1, large.size(), fd);
+  EXPECT_EQ(wakes, 1);
+  ASSERT_TRUE(fake_managers[outgoing_manager].send_buffer(1, std::vector<std::uint8_t>(64, 0xA5)));
+  EXPECT_EQ(wakes, 2);
+  // Two transfers already wait, so this one is refused without a wake.
+  EXPECT_FALSE(fake_managers[outgoing_manager].send_buffer(1, std::vector<std::uint8_t>(64, 0x11)));
+  EXPECT_EQ(wakes, 2);
+
+  // 64 chunks fill the 1 MiB window: ten passes of six, then four more and a stall.
+  int passes = 0;
+  for (; passes < 128 && sender.hasPendingOutput(); ++passes) {
+    sender.pump(discard);
+  }
+  EXPECT_EQ(passes, 11);
+  auto stats = sender.telemetry();
+  EXPECT_EQ(stats.pump_passes, 11U);
+  EXPECT_EQ(stats.chunks_sent, 64U);
+  EXPECT_EQ(stats.flight_window_stalls, 1U);
+  EXPECT_EQ(stats.transfers_sent, 0U);
+
+  // A pass against a full window sends nothing and counts as a stall.
+  sender.pump(discard);
+  stats = sender.telemetry();
+  EXPECT_EQ(stats.pump_passes, 12U);
+  EXPECT_EQ(stats.chunks_sent, 64U);
+  EXPECT_EQ(stats.flight_window_stalls, 2U);
+
+  // Abort the large transfer; the queued in-memory snapshot goes out in one chunk.
+  const auto abort_packet = packet(1, 8, 2, 1, large.size(), 0);
+  sender.handlePacket(view(abort_packet), discard);
+  ASSERT_TRUE(sender.hasPendingOutput());
+  sender.pump(discard);
+  stats = sender.telemetry();
+  EXPECT_EQ(stats.pump_passes, 13U);
+  EXPECT_EQ(stats.chunks_sent, 65U);
+  EXPECT_EQ(stats.flight_window_stalls, 2U);
+  EXPECT_EQ(stats.transfers_sent, 1U);
+  EXPECT_EQ(stats.in_memory_sent, 1U);
+  EXPECT_EQ(stats.disk_sent, 0U);
+  EXPECT_FALSE(sender.hasPendingOutput());
+  EXPECT_EQ(wakes, 2);
+
+  sender.stop();
+  fake_managers.erase(outgoing_manager);
 }

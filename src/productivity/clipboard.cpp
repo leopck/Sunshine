@@ -24,6 +24,7 @@
 #include <array>
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdio>
@@ -190,8 +191,8 @@ bool checkedAdd(std::uint64_t a, std::uint64_t b,
 }
 
 std::uint16_t load16(const std::uint8_t *p) noexcept {
-  return static_cast<std::uint16_t>(p[0]) |
-         (static_cast<std::uint16_t>(p[1]) << 8);
+  return static_cast<std::uint16_t>(static_cast<unsigned>(p[0]) |
+                                    (static_cast<unsigned>(p[1]) << 8));
 }
 
 std::uint32_t load32(const std::uint8_t *p) noexcept {
@@ -462,11 +463,8 @@ bool finishOutgoingFd(UniqueFd &fd, std::uint64_t &totalBytes) {
   return true;
 }
 
-std::vector<std::uint8_t> commonHeader(std::uint16_t operation,
-                                       std::uint32_t count,
-                                       std::uint64_t archiveBytes) {
-  std::vector<std::uint8_t> out;
-  out.reserve(kCommonHeaderBytes);
+void appendCommonHeader(std::vector<std::uint8_t> &out, std::uint16_t operation,
+                        std::uint32_t count, std::uint64_t archiveBytes) {
   out.insert(out.end(), {'P', 'C', 'B', 'B'});
   append16(out, kWireVersion);
   append16(out, operation);
@@ -474,6 +472,14 @@ std::vector<std::uint8_t> commonHeader(std::uint16_t operation,
   append32(out, count);
   append64(out, archiveBytes);
   append64(out, 0);
+}
+
+std::vector<std::uint8_t> commonHeader(std::uint16_t operation,
+                                       std::uint32_t count,
+                                       std::uint64_t archiveBytes) {
+  std::vector<std::uint8_t> out;
+  out.reserve(kCommonHeaderBytes);
+  appendCommonHeader(out, operation, count, archiveBytes);
   return out;
 }
 
@@ -532,6 +538,42 @@ private:
   int fd_;
   std::uint64_t remaining_;
   std::uint64_t offset_ = 0;
+};
+
+// Reads a complete in-memory transfer. take() returns views into the buffer,
+// so payloads are not copied.
+class MemoryReader {
+public:
+  explicit MemoryReader(const std::vector<std::uint8_t> &bytes) noexcept
+      : data_(bytes.data()), size_(bytes.size()) {}
+
+  const std::uint8_t *take(std::size_t bytes) noexcept {
+    if (bytes > size_ - offset_) {
+      return nullptr;
+    }
+    const std::uint8_t *view = data_ + offset_;
+    offset_ += bytes;
+    return view;
+  }
+  bool read(void *data, std::size_t bytes) noexcept {
+    const std::uint8_t *view = take(bytes);
+    if (!view) {
+      return false;
+    }
+    std::memcpy(data, view, bytes);
+    return true;
+  }
+  bool begin(CommonHeader &header) noexcept {
+    std::array<std::uint8_t, kCommonHeaderBytes> bytes{};
+    return offset_ == 0 && read(bytes.data(), bytes.size()) &&
+           parseCommon(bytes, header) && header.archiveBytes == size_;
+  }
+  std::uint64_t remaining() const noexcept { return size_ - offset_; }
+
+private:
+  const std::uint8_t *data_;
+  std::size_t size_;
+  std::size_t offset_ = 0;
 };
 
 bool utf8ToWide(const std::string &input, std::wstring &output) {
@@ -963,9 +1005,25 @@ struct Representation {
   std::vector<std::uint8_t> bytes;
 };
 
-bool serializeRepresentations(std::vector<Representation> &formats,
-                              UniqueFd &output, std::uint64_t &totalBytes) {
-  auto computeTotal = [&](const std::vector<Representation> &items,
+// A validated representation inside storage owned by the caller.
+struct RepresentationView {
+  std::uint32_t kind = 0;
+  const std::uint8_t *data = nullptr;
+  std::size_t size = 0;
+};
+
+void appendRepresentationHeader(std::vector<std::uint8_t> &out,
+                                const Representation &format) {
+  append32(out, format.kind);
+  append32(out, 0);
+  append64(out, format.bytes.size());
+}
+
+// Sets totalBytes to the exact snapshot size. Over 64 MiB, uncompressed
+// CF_DIB is dropped first when a compressed image is present.
+bool planSnapshot(std::vector<Representation> &formats,
+                  std::uint64_t &totalBytes) {
+  auto computeTotal = [](const std::vector<Representation> &items,
                           std::uint64_t &bytesOut) -> bool {
     bytesOut = kCommonHeaderBytes;
     for (const Representation &format : items) {
@@ -996,10 +1054,14 @@ bool serializeRepresentations(std::vector<Representation> &formats,
       }
     }
   }
-  if (formats.empty() || formats.size() > kMaxRepresentations ||
-      totalBytes > kMaxSnapshotBytes) {
-    return false;
-  }
+  return !formats.empty() && formats.size() <= kMaxRepresentations &&
+         totalBytes <= kMaxSnapshotBytes;
+}
+
+// %TEMP% path. totalBytes enters as the planned size and leaves as the
+// file's exact length.
+bool serializeRepresentations(const std::vector<Representation> &formats,
+                              UniqueFd &output, std::uint64_t &totalBytes) {
   output = createTemporaryFd();
   if (output.get() < 0 ||
       !writeFd(output.get(), commonHeader(kSnapshotFormatId,
@@ -1010,9 +1072,7 @@ bool serializeRepresentations(std::vector<Representation> &formats,
   for (const Representation &format : formats) {
     std::vector<std::uint8_t> header;
     header.reserve(kRepresentationHeaderBytes);
-    append32(header, format.kind);
-    append32(header, 0);
-    append64(header, format.bytes.size());
+    appendRepresentationHeader(header, format);
     if (!writeFd(output.get(), header) || !writeFd(output.get(), format.bytes)) {
       return false;
     }
@@ -1020,51 +1080,117 @@ bool serializeRepresentations(std::vector<Representation> &formats,
   return finishOutgoingFd(output, totalBytes) && totalBytes <= kMaxSnapshotBytes;
 }
 
-// Representation parsing follows.
+// In-memory path for a planned snapshot of at most kInMemoryStagingMaxBytes.
+// It produces the same bytes as serializeRepresentations and no file.
+bool serializeRepresentationsToBytes(const std::vector<Representation> &formats,
+                                     std::uint64_t totalBytes,
+                                     std::vector<std::uint8_t> &out) {
+  if (totalBytes > kInMemoryStagingMaxBytes) {
+    return false;
+  }
+  out.clear();
+  out.reserve(static_cast<std::size_t>(totalBytes));
+  appendCommonHeader(out, kSnapshotFormatId,
+                     static_cast<std::uint32_t>(formats.size()), totalBytes);
+  for (const Representation &format : formats) {
+    appendRepresentationHeader(out, format);
+    out.insert(out.end(), format.bytes.begin(), format.bytes.end());
+  }
+  return out.size() == totalBytes;
+}
 
+// Representation parsing follows. The fd and memory readers share the same
+// record checks.
 
+bool snapshotCommonValid(const CommonHeader &common) noexcept {
+  return common.operation == kSnapshotFormatId && common.count != 0 &&
+         common.count <= kMaxRepresentations;
+}
+
+bool parseRepresentationHeader(
+    const std::array<std::uint8_t, kRepresentationHeaderBytes> &header,
+    std::uint64_t remaining, const std::vector<RepresentationView> &prior,
+    std::uint32_t &kind, std::size_t &size) {
+  kind = load32(header.data());
+  const std::uint64_t declared = load64(header.data() + 8);
+  if (load32(header.data() + 4) != 0 || kind < kTextKind || kind > kJfifKind ||
+      declared == 0 || declared > remaining || declared > SIZE_MAX) {
+    return false;
+  }
+  for (const RepresentationView &view : prior) {
+    if (view.kind == kind) {
+      return false;
+    }
+  }
+  if (kind == kTextKind && (declared < 2 || (declared & 1) != 0)) {
+    return false;
+  }
+  size = static_cast<std::size_t>(declared);
+  return true;
+}
+
+bool representationPayloadValid(std::uint32_t kind, const std::uint8_t *data,
+                                std::size_t size) noexcept {
+  return kind != kTextKind || (data[size - 2] == 0 && data[size - 1] == 0);
+}
+
+// Parses an fd transfer. views point into storage.
 bool parseRepresentations(int fd, std::uint64_t totalBytes,
-                          std::vector<Representation> &formats) {
+                          std::vector<Representation> &storage,
+                          std::vector<RepresentationView> &views) {
   ArchiveReader reader(fd, totalBytes);
   CommonHeader common;
   if (!reader.seekEndAndCheckSize() || !reader.begin(common) ||
-      common.operation != kSnapshotFormatId || common.count == 0 ||
-      common.count > kMaxRepresentations) {
+      !snapshotCommonValid(common)) {
     return false;
   }
+  storage.reserve(common.count);
+  views.reserve(common.count);
   for (std::uint32_t index = 0; index != common.count; ++index) {
     std::array<std::uint8_t, kRepresentationHeaderBytes> header{};
-    if (!reader.read(header.data(), header.size()) ||
-        load32(header.data() + 4) != 0) {
-      return false;
-    }
     Representation format;
-    format.kind = load32(header.data());
-    const std::uint64_t size = load64(header.data() + 8);
-    if (format.kind < kTextKind || format.kind > kJfifKind || size == 0 ||
-        size > reader.remaining() || size > SIZE_MAX) {
+    std::size_t size = 0;
+    if (!reader.read(header.data(), header.size()) ||
+        !parseRepresentationHeader(header, reader.remaining(), views,
+                                   format.kind, size)) {
       return false;
     }
-    for (const Representation &prior : formats) {
-      if (prior.kind == format.kind) {
-        return false;
-      }
-    }
-    if (format.kind == kTextKind &&
-        (size < 2 || (size & 1) != 0)) {
+    format.bytes.resize(size);
+    if (!reader.read(format.bytes.data(), size) ||
+        !representationPayloadValid(format.kind, format.bytes.data(), size)) {
       return false;
     }
-    format.bytes.resize(static_cast<std::size_t>(size));
-    if (!reader.read(format.bytes.data(), format.bytes.size())) {
-      return false;
-    }
-    if (format.kind == kTextKind &&
-        (format.bytes[size - 2] != 0 || format.bytes[size - 1] != 0)) {
-      return false;
-    }
-    formats.push_back(std::move(format));
+    views.push_back(RepresentationView{format.kind, format.bytes.data(), size});
+    storage.push_back(std::move(format));
   }
-  return reader.remaining() == 0 && !formats.empty();
+  return reader.remaining() == 0 && !views.empty();
+}
+
+// Parses an in-memory transfer. views point into bytes.
+bool parseRepresentations(const std::vector<std::uint8_t> &bytes,
+                          std::vector<RepresentationView> &views) {
+  MemoryReader reader(bytes);
+  CommonHeader common;
+  if (!reader.begin(common) || !snapshotCommonValid(common)) {
+    return false;
+  }
+  views.reserve(common.count);
+  for (std::uint32_t index = 0; index != common.count; ++index) {
+    std::array<std::uint8_t, kRepresentationHeaderBytes> header{};
+    std::uint32_t kind = 0;
+    std::size_t size = 0;
+    if (!reader.read(header.data(), header.size()) ||
+        !parseRepresentationHeader(header, reader.remaining(), views, kind,
+                                   size)) {
+      return false;
+    }
+    const std::uint8_t *data = reader.take(size);
+    if (!data || !representationPayloadValid(kind, data, size)) {
+      return false;
+    }
+    views.push_back(RepresentationView{kind, data, size});
+  }
+  return reader.remaining() == 0 && !views.empty();
 }
 
 class ScopedClipboard {
@@ -1278,20 +1404,20 @@ bool makeGlobal(const void *data, std::size_t bytes, GlobalBuffer &buffer) {
   return true;
 }
 
-bool prepareRepresentations(const std::vector<Representation> &formats,
+bool prepareRepresentations(const std::vector<RepresentationView> &formats,
                             const std::array<FormatMap, kMaxRepresentations> &maps,
                             std::vector<GlobalBuffer> &buffers,
                             std::vector<UINT> &nativeFormats) {
-  for (const Representation &format : formats) {
+  for (const RepresentationView &format : formats) {
     const auto found = std::find_if(
         maps.begin(), maps.end(), [&](const FormatMap &map) {
           return map.kind == format.kind;
         });
-    if (found == maps.end() || format.bytes.size() > SIZE_MAX) {
+    if (found == maps.end()) {
       return false;
     }
     GlobalBuffer buffer;
-    if (!makeGlobal(format.bytes.data(), format.bytes.size(), buffer)) {
+    if (!makeGlobal(format.data, format.size, buffer)) {
       return false;
     }
     nativeFormats.push_back(found->clipboardFormat);
@@ -1366,7 +1492,7 @@ bool setEntryMetadata(const std::wstring &path, const FileEntry &entry) {
   if (entry.flags & kReadOnlyFlag) {
     attributes |= FILE_ATTRIBUTE_READONLY;
   } else {
-    attributes &= ~FILE_ATTRIBUTE_READONLY;
+    attributes &= ~static_cast<DWORD>(FILE_ATTRIBUTE_READONLY);
   }
   return SetFileAttributesW(nativePath.c_str(), attributes) != 0;
 }
@@ -1609,19 +1735,31 @@ bool prepareDropFiles(const StagingArea &stage,
   return true;
 }
 
+std::uint64_t elapsedMicroseconds(
+    std::chrono::steady_clock::time_point started) noexcept {
+  const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
+                           std::chrono::steady_clock::now() - started)
+                           .count();
+  return elapsed > 0 ? static_cast<std::uint64_t>(elapsed) : 0;
+}
+
 } // namespace
 
 struct Manager::Impl {
   Impl() = default;
 
+  // One queued remote transfer. A disk transfer owns fd. A memory snapshot
+  // has fd -1 and owns bytes. Both kinds share one FIFO queue.
   struct Incoming {
-    std::uint32_t formatId;
-    std::uint64_t totalBytes;
-    int fd;
+    std::uint32_t formatId = 0;
+    std::uint64_t totalBytes = 0;
+    int fd = -1;
+    std::vector<std::uint8_t> bytes;
   };
 
   bool start(SendCallback callback, DesktopSyncCallback sync,
-             StartDiagnosticCallback diagnostic) {
+             StartDiagnosticCallback diagnostic,
+             SendBufferCallback bufferCallback) {
     std::lock_guard<std::mutex> lifecycleLock(lifecycleMutex);
     {
       std::lock_guard<std::mutex> lock(stateMutex);
@@ -1636,6 +1774,7 @@ struct Manager::Impl {
       worker.join();
     }
     send = std::move(callback);
+    sendBuffer = std::move(bufferCallback);
     desktopSync = std::move(sync);
     diagnostics = std::move(diagnostic);
     localPending = false;
@@ -1648,6 +1787,7 @@ struct Manager::Impl {
     } catch (...) {
       reportStartFailure("thread-create", 0);
       send = {};
+      sendBuffer = {};
       desktopSync = {};
       diagnostics = {};
       return false;
@@ -1659,6 +1799,7 @@ struct Manager::Impl {
     if (!initialized || stopping) {
       worker.join();
       send = {};
+      sendBuffer = {};
       desktopSync = {};
       diagnostics = {};
       return false;
@@ -1711,6 +1852,7 @@ struct Manager::Impl {
       workerThreadId = 0;
     }
     send = {};
+    sendBuffer = {};
     diagnostics = {};
   }
 
@@ -1740,7 +1882,11 @@ struct Manager::Impl {
         return false;
       }
       const int raw = owned.get();
-      queue.push_back(Incoming{formatId, totalBytes, raw});
+      Incoming transfer;
+      transfer.formatId = formatId;
+      transfer.totalBytes = totalBytes;
+      transfer.fd = raw;
+      queue.push_back(std::move(transfer));
       owned.release();
       posted = PostMessageW(hwnd, kMessageRemote, 0, 0) != 0;
       if (!posted) {
@@ -1757,6 +1903,74 @@ struct Manager::Impl {
       return false;
     }
     return posted;
+  }
+
+  bool applyRemoteBuffer(std::uint32_t formatId,
+                         std::vector<std::uint8_t> bytes) noexcept {
+    if (formatId != kSnapshotFormatId || bytes.size() < kCommonHeaderBytes ||
+        bytes.size() > kInMemoryStagingMaxBytes ||
+        bytes.size() > kMaxSnapshotBytes) {
+      return false;
+    }
+    bool posted = false;
+    try {
+      std::lock_guard<std::mutex> lock(stateMutex);
+      if (!running || !hwnd) {
+        return false;
+      }
+      std::lock_guard<std::mutex> queueLock(queueMutex);
+      if (queue.size() >= kMaxQueuedRemote) {
+        return false;
+      }
+      Incoming transfer;
+      transfer.formatId = formatId;
+      transfer.totalBytes = bytes.size();
+      transfer.bytes = std::move(bytes);
+      queue.push_back(std::move(transfer));
+      posted = PostMessageW(hwnd, kMessageRemote, 0, 0) != 0;
+      if (!posted) {
+        // queueMutex is still held, so the new item is the last one.
+        queue.pop_back();
+      }
+    } catch (...) {
+      return false;
+    }
+    return posted;
+  }
+
+  Telemetry telemetry() const {
+    std::lock_guard<std::mutex> lock(telemetryMutex);
+    return stats;
+  }
+
+  void recordCapture(bool inMemory, std::uint64_t payloadBytes,
+                     std::chrono::steady_clock::time_point started) noexcept {
+    const std::uint64_t elapsed = elapsedMicroseconds(started);
+    try {
+      std::lock_guard<std::mutex> lock(telemetryMutex);
+      ++stats.captureCount;
+      ++(inMemory ? stats.inMemoryCaptures : stats.diskCaptures);
+      stats.lastCaptureUs = elapsed;
+      stats.lastPayloadBytes = payloadBytes;
+      stats.bytesSent += payloadBytes;
+    } catch (...) {
+      // Telemetry must not change clipboard behavior.
+    }
+  }
+
+  void recordApply(bool inMemory, std::uint64_t payloadBytes,
+                   std::chrono::steady_clock::time_point started) noexcept {
+    const std::uint64_t elapsed = elapsedMicroseconds(started);
+    try {
+      std::lock_guard<std::mutex> lock(telemetryMutex);
+      ++stats.applyCount;
+      ++(inMemory ? stats.inMemoryApplies : stats.diskApplies);
+      stats.lastApplyUs = elapsed;
+      stats.lastPayloadBytes = payloadBytes;
+      stats.bytesReceived += payloadBytes;
+    } catch (...) {
+      // Telemetry must not change clipboard behavior.
+    }
   }
 
   void signalInit(bool success) {
@@ -1858,6 +2072,7 @@ struct Manager::Impl {
     if (stopping) {
       return;
     }
+    const auto started = std::chrono::steady_clock::now();
     localPending = false;
     const DWORD sequence = observedSequence;
     std::vector<Representation> formats;
@@ -1885,7 +2100,9 @@ struct Manager::Impl {
       return;
     }
     UniqueFd archive;
+    std::vector<std::uint8_t> buffer;
     std::uint64_t totalBytes = 0;
+    bool inMemory = false;
     bool serialized = false;
     try {
       if (outgoingFormat == kFileArchiveFormatId) {
@@ -1893,8 +2110,12 @@ struct Manager::Impl {
         std::uint64_t fileBytes = 0;
         serialized = expandSources(sources, entries, fileBytes) &&
                      serializeFiles(entries, fileBytes, archive, totalBytes);
-      } else {
-        serialized = serializeRepresentations(formats, archive, totalBytes);
+      } else if (planSnapshot(formats, totalBytes)) {
+        inMemory = static_cast<bool>(sendBuffer) &&
+                   totalBytes <= kInMemoryStagingMaxBytes;
+        serialized =
+            inMemory ? serializeRepresentationsToBytes(formats, totalBytes, buffer)
+                     : serializeRepresentations(formats, archive, totalBytes);
       }
     } catch (...) {
       serialized = false;
@@ -1911,6 +2132,18 @@ struct Manager::Impl {
       scheduleLatest(window);
       return;
     }
+    if (inMemory) {
+      bool accepted = false;
+      try {
+        accepted = sendBuffer(kSnapshotFormatId, std::move(buffer));
+      } catch (...) {
+        // A throwing transport drops this snapshot, as a false return does.
+      }
+      if (accepted) {
+        recordCapture(true, totalBytes, started);
+      }
+      return;
+    }
     try {
       // send() always owns archive.get(), including status errors and throws.
       const int raw = archive.release();
@@ -1918,6 +2151,7 @@ struct Manager::Impl {
     } catch (...) {
       // The callback contract still consumes the fd when it throws.
     }
+    recordCapture(false, totalBytes, started);
   }
 
   bool freshBeforeRemote() const {
@@ -1930,31 +2164,37 @@ struct Manager::Impl {
 
   void drainRemote() {
     while (!stopping) {
-      Incoming incoming{};
+      Incoming incoming;
       {
         std::lock_guard<std::mutex> lock(queueMutex);
         if (queue.empty()) {
           return;
         }
-        incoming = queue.front();
+        incoming = std::move(queue.front());
         queue.pop_front();
       }
       UniqueFd owned(incoming.fd);
-      processRemote(incoming.formatId, incoming.totalBytes, owned);
+      processRemote(incoming, owned);
     }
   }
 
-  void processRemote(std::uint32_t formatId, std::uint64_t totalBytes,
-                     UniqueFd &owned) {
+  void processRemote(const Incoming &incoming, UniqueFd &owned) {
+    const auto started = std::chrono::steady_clock::now();
     if (!freshBeforeRemote()) {
       return;
     }
     const DWORD expectedSequence = observedSequence;
-    if (formatId == kSnapshotFormatId) {
-      std::vector<Representation> formats;
+    if (incoming.formatId == kSnapshotFormatId) {
+      const bool inMemory = owned.get() < 0;
+      std::vector<Representation> storage;
+      std::vector<RepresentationView> formats;
       try {
-        if (!parseRepresentations(owned.get(), totalBytes, formats) ||
-            GetClipboardSequenceNumber() != expectedSequence || stopping) {
+        const bool parsed =
+            inMemory ? parseRepresentations(incoming.bytes, formats)
+                     : parseRepresentations(owned.get(), incoming.totalBytes,
+                                            storage, formats);
+        if (!parsed || GetClipboardSequenceNumber() != expectedSequence ||
+            stopping) {
           return;
         }
         std::vector<GlobalBuffer> buffers;
@@ -1969,6 +2209,9 @@ struct Manager::Impl {
           noteRemoteSequence(hwnd);
           retirePublished();
         }
+        if (result == CommitResult::Applied) {
+          recordApply(inMemory, incoming.totalBytes, started);
+        }
       } catch (...) {
         return;
       }
@@ -1978,7 +2221,8 @@ struct Manager::Impl {
     StagingArea stage;
     std::vector<FileEntry> entries;
     try {
-      if (!extractFileArchive(owned.get(), totalBytes, stopping, stage, entries) ||
+      if (!extractFileArchive(owned.get(), incoming.totalBytes, stopping, stage,
+                              entries) ||
           GetClipboardSequenceNumber() != expectedSequence || stopping) {
         return;
       }
@@ -2001,6 +2245,7 @@ struct Manager::Impl {
         if (!oldRoot.empty()) {
           removeTree(oldRoot);
         }
+        recordApply(false, incoming.totalBytes, started);
       } else if (changed) {
         noteRemoteSequence(hwnd);
         retirePublished();
@@ -2017,7 +2262,9 @@ struct Manager::Impl {
       pending.swap(queue);
     }
     for (const Incoming &item : pending) {
-      _close(item.fd);
+      if (item.fd >= 0) {
+        _close(item.fd);
+      }
     }
   }
 
@@ -2154,6 +2401,7 @@ struct Manager::Impl {
 
   DesktopSyncCallback desktopSync;
   SendCallback send;
+  SendBufferCallback sendBuffer;
   StartDiagnosticCallback diagnostics;
   std::thread worker;
   std::mutex lifecycleMutex;
@@ -2177,6 +2425,9 @@ struct Manager::Impl {
   bool localPending = false;
   bool openRetryUsed = false;
   std::wstring publishedRoot;
+
+  mutable std::mutex telemetryMutex;
+  Telemetry stats;
 };
 
 Manager::Manager()
@@ -2187,10 +2438,12 @@ Manager::~Manager() {
   }
 }
 
-bool Manager::start(SendCallback send, DesktopSyncCallback desktopSync,
-                    StartDiagnosticCallback diagnostic) {
-  return impl_->start(std::move(send), std::move(desktopSync),
-                      std::move(diagnostic));
+bool Manager::start(SendCallback onLocalChange,
+                    DesktopSyncCallback onThreadStart,
+                    StartDiagnosticCallback onStartFailure,
+                    SendBufferCallback onLocalBuffer) {
+  return impl_->start(std::move(onLocalChange), std::move(onThreadStart),
+                      std::move(onStartFailure), std::move(onLocalBuffer));
 }
 void Manager::stop() noexcept { impl_->stop(); }
 bool Manager::running() const noexcept {
@@ -2201,5 +2454,10 @@ bool Manager::applyRemote(std::uint32_t formatId, std::uint64_t totalBytes,
                           int fd) {
   return impl_->applyRemote(formatId, totalBytes, fd);
 }
+bool Manager::applyRemoteBuffer(std::uint32_t format,
+                                std::vector<std::uint8_t> bytes) {
+  return impl_->applyRemoteBuffer(format, std::move(bytes));
+}
+Telemetry Manager::telemetry() const { return impl_->telemetry(); }
 
 } // namespace productivity::clipboard
