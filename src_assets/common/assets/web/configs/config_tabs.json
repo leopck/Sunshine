@@ -31,6 +31,7 @@
       "mouse": "enabled",
       "high_resolution_scrolling": "enabled",
       "native_pen_touch": "enabled",
+      "clipboard_sync": "enabled",
       "keybindings": "[0x10,0xA0,0x11,0xA2,0x12,0xA4]"
     }
   },
@@ -61,7 +62,9 @@
       },
       "max_bitrate": 0,
       "max_stream_resolution": "",
-      "minimum_fps_target": 0
+      "minimum_fps_target": 0,
+      "adaptive_bitrate": "enabled",
+      "static_screen_refinement": "enabled"
     }
   },
   {

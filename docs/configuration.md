@@ -755,6 +755,31 @@ consent prompt for directory ACLs, so the Web UI shows setup steps for correctin
     </tr>
 </table>
 
+### clipboard_sync
+
+<table>
+    <tr>
+        <td>Description</td>
+        <td colspan="2">
+            Allow productivity clients to share the clipboard with this host.
+            <br>
+            When disabled, Sunshine does not offer clipboard sync to clients and ignores clipboard messages.
+        </td>
+    </tr>
+    <tr>
+        <td>Default</td>
+        <td colspan="2">@code{}
+            enabled
+            @endcode</td>
+    </tr>
+    <tr>
+        <td>Example</td>
+        <td colspan="2">@code{}
+            clipboard_sync = disabled
+            @endcode</td>
+    </tr>
+</table>
+
 ### keybindings
 
 <table>
@@ -1572,6 +1597,63 @@ consent prompt for directory ACLs, so the Web UI shows setup steps for correctin
     <tr>
         <td>1-1000</td>
         <td>Specify your own value. The real minimum may differ from this value.</td>
+    </tr>
+</table>
+
+### adaptive_bitrate
+
+<table>
+    <tr>
+        <td>Description</td>
+        <td colspan="2">
+            Lower the video bitrate when the client reports lost frames, then raise it again once the link
+            stays clean.
+            <br>
+            On loss the bitrate drops to 85% of its current value, at most once every 2 seconds, and never
+            below 25% of the client's request (and never below 500 Kbps). After about 6 seconds without loss
+            it rises by 5% of the request every 2 seconds until it reaches the full request again.
+            <br>
+            Without loss the stream always uses the full requested bitrate.
+        </td>
+    </tr>
+    <tr>
+        <td>Default</td>
+        <td colspan="2">@code{}
+            enabled
+            @endcode</td>
+    </tr>
+    <tr>
+        <td>Example</td>
+        <td colspan="2">@code{}
+            adaptive_bitrate = disabled
+            @endcode</td>
+    </tr>
+</table>
+
+### static_screen_refinement
+
+<table>
+    <tr>
+        <td>Description</td>
+        <td colspan="2">
+            When the screen stops changing, encode the last frame twice more about 100 ms apart so the
+            encoder can sharpen text, then send no video until the screen changes again.
+            <br>
+            This applies only when [minimum_fps_target](#minimum_fps_target) is 0 and after the first frame
+            has been captured. A non-zero minimum_fps_target keeps sending duplicate frames instead.
+        </td>
+    </tr>
+    <tr>
+        <td>Default</td>
+        <td colspan="2">@code{}
+            enabled
+            @endcode</td>
+    </tr>
+    <tr>
+        <td>Example</td>
+        <td colspan="2">@code{}
+            static_screen_refinement = disabled
+            @endcode</td>
     </tr>
 </table>
 

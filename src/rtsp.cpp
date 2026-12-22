@@ -900,7 +900,9 @@ namespace rtsp_stream {
     // Advertise the Sunshine platform capabilities and optional productivity protocol.
     uint32_t feature_flags = (uint32_t) (platf::get_capabilities() | platf::platform_caps::controller_model);
 #ifdef _WIN32
-    feature_flags |= LI_FF_CLIPBOARD_V1;
+    if (config::input.clipboard_sync) {
+      feature_flags |= LI_FF_CLIPBOARD_V1;
+    }
     if (video::last_encoder_probe_supports_combined_display) {
       feature_flags |= LI_FF_COMBINED_DISPLAY_V1;
     }

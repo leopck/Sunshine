@@ -234,6 +234,8 @@ namespace config {
 
     int max_bitrate;  ///< Maximum bitrate ceiling in kbps for bitrate requested from the client.
     double minimum_fps_target;  ///< Lowest framerate that will be used when streaming. Range 0-1000, 0 = half of client's requested framerate.
+    bool adaptive_bitrate;  ///< Lower the encoder bitrate on reported frame loss and restore it on a clean link.
+    bool static_screen_refinement;  ///< Encode a static screen a bounded number of extra times, then stop until it changes.
   };
 
   /**
@@ -324,6 +326,7 @@ namespace config {
 
     bool high_resolution_scrolling;  ///< Enable high-resolution mouse-wheel events.
     bool native_pen_touch;  ///< Enable native pen and touch injection.
+    bool clipboard_sync;  ///< Offer and run productivity clipboard sync for capable clients.
   };
 
   namespace flag {

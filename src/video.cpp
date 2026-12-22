@@ -36,6 +36,7 @@ extern "C" {
 #include "logging.h"
 #include "nvenc/nvenc_encoder.h"
 #include "platform/common.h"
+#include "productivity_video.h"
 #include "sync.h"
 #include "video.h"
 #include "video_capture_groups.h"
@@ -484,6 +485,7 @@ namespace video {
       sps = std::move(other.sps);
       vps = std::move(other.vps);
       frame_timestamps = std::move(other.frame_timestamps);
+      rate_base = other.rate_base;
 
       inject = other.inject;
 
@@ -536,7 +538,50 @@ namespace video {
       request_idr_frame();
     }
 
+    /**
+     * @brief Scale the codec rate-control fields from their opened values.
+     *
+     * The opened values belong to the client-requested bitrate, so the same host
+     * caps and buffer ratios carry over. FFmpeg encoders with runtime
+     * reconfiguration (NVENC, QSV, libx264) pick the change up on the next frame;
+     * others keep their opened rate.
+     *
+     * @param bitrate_kbps New bitrate in kbps, relative to the client-requested bitrate.
+     * @return `true` when the codec context was updated.
+     */
+    bool set_bitrate(int bitrate_kbps) override {
+      if (!avcodec_ctx || bitrate_kbps <= 0 || rate_base.requested_kbps <= 0) {
+        return false;
+      }
+
+      const auto scale = [bitrate_kbps, this](int64_t value) {
+        return av_rescale(value, bitrate_kbps, rate_base.requested_kbps);
+      };
+      auto *ctx = avcodec_ctx.get();
+      ctx->rc_max_rate = scale(rate_base.rc_max_rate);
+      ctx->bit_rate = scale(rate_base.bit_rate);
+      if (rate_base.bit_rate < rate_base.rc_max_rate) {
+        // Keep encoders that emulate CBR with VBR (bit_rate < rc_max_rate) in VBR mode.
+        ctx->bit_rate = std::min(ctx->bit_rate, ctx->rc_max_rate - 1);
+      }
+      ctx->rc_min_rate = scale(rate_base.rc_min_rate);
+      ctx->rc_buffer_size = static_cast<int>(scale(rate_base.rc_buffer_size));
+      return true;
+    }
+
+    /**
+     * @brief Codec rate-control fields as opened for the client-requested bitrate.
+     */
+    struct rate_base_t {
+      int requested_kbps = 0;  ///< Client-requested bitrate the codec was opened for.
+      int64_t bit_rate = 0;  ///< Opened `AVCodecContext::bit_rate`.
+      int64_t rc_max_rate = 0;  ///< Opened `AVCodecContext::rc_max_rate`.
+      int64_t rc_min_rate = 0;  ///< Opened `AVCodecContext::rc_min_rate`.
+      int64_t rc_buffer_size = 0;  ///< Opened `AVCodecContext::rc_buffer_size`.
+    };
+
     avcodec_ctx_t avcodec_ctx;  ///< FFmpeg codec context owned by the encode session.
+    rate_base_t rate_base;  ///< Opened rate-control fields used to rescale runtime bitrate changes.
     std::unique_ptr<platf::avcodec_encode_device_t> device;  ///< Platform device used by the FFmpeg hardware encoder.
 
     std::vector<packet_raw_t::replace_t> replacements;  ///< NAL-unit byte ranges that must be replaced before packet send.
@@ -605,6 +650,16 @@ namespace video {
       if (!device->nvenc->invalidate_ref_frames(first_frame, last_frame)) {
         force_idr = true;
       }
+    }
+
+    /**
+     * @brief Reconfigure the NVENC bitrate in place.
+     *
+     * @param bitrate_kbps New bitrate in kbps.
+     * @return `true` when NVENC accepted the new bitrate.
+     */
+    bool set_bitrate(int bitrate_kbps) override {
+      return device && device->nvenc && device->nvenc->set_bitrate(bitrate_kbps);
     }
 
     /**
@@ -717,6 +772,8 @@ namespace video {
     const encoder_t *encoder_p;  ///< Encoder selected for this stream's video format.
     int frame_nr;  ///< Next capture-frame number assigned to encoded packets.
     stream::session_t *channel_data;  ///< Stream session forwarded to packet senders.
+    safe::mail_raw_t::event_t<int> target_bitrate_events;  ///< Event carrying a new encoder bitrate in kbps.
+    int target_bitrate_kbps;  ///< Last requested runtime bitrate in kbps; 0 keeps the client-requested bitrate.
   };
 
   /**
@@ -2242,6 +2299,20 @@ namespace video {
   }
 
   /**
+   * @brief Apply a runtime bitrate change to an encode session and log the outcome.
+   *
+   * @param session Encode session.
+   * @param bitrate_kbps New bitrate in kbps.
+   */
+  void apply_target_bitrate(encode_session_t &session, int bitrate_kbps) {
+    if (session.set_bitrate(bitrate_kbps)) {
+      BOOST_LOG(info) << "Video encoder bitrate set to "sv << bitrate_kbps << " Kbps"sv;
+    } else {
+      BOOST_LOG(warning) << "Video encoder could not change its bitrate to "sv << bitrate_kbps << " Kbps"sv;
+    }
+  }
+
+  /**
    * @brief Create an AVCodec encode session.
    *
    * FFmpeg's `av1_nvenc` ignores `AVCodecContext::slices`. Requests for zero or one slice keep the automatic layout.
@@ -2660,6 +2731,13 @@ namespace video {
       // 0 ==> don't inject, 1 ==> inject for h264, 2 ==> inject for hevc
       config.videoFormat <= 1 ? (1 - static_cast<int>(video_format[encoder_t::VUI_PARAMETERS])) * (1 + config.videoFormat) : 0
     );
+    session->rate_base = {
+      config.bitrate,
+      session->avcodec_ctx->bit_rate,
+      session->avcodec_ctx->rc_max_rate,
+      session->avcodec_ctx->rc_min_rate,
+      session->avcodec_ctx->rc_buffer_size,
+    };
 
     return session;
   }
@@ -2742,9 +2820,11 @@ namespace video {
    * @param reinit_event Signal raised while the encoder/display is reinitializing.
    * @param encoder Selected encoder.
    * @param channel_data Stream session carried with each encoded packet.
+   * @param target_bitrate_kbps Last runtime bitrate in kbps, kept across encoder reinit; 0 keeps the client bitrate.
    */
   void encode_run(
     int &frame_nr,  // Store progress of the frame number
+    int &target_bitrate_kbps,
     safe::mail_t mail,
     img_event_t images,
     config_t config,
@@ -2785,6 +2865,20 @@ namespace video {
     auto packets = mail::man->queue<packet_t>(mail::video_packets);
     auto idr_events = mail->event<bool>(mail::idr);
     auto invalidate_ref_frames_events = mail->event<std::pair<int64_t, int64_t>>(mail::invalidate_ref_frames);
+    auto target_bitrate_events = mail->event<int>(target_bitrate_mail);
+
+    // A reinitialized encoder opens at the client bitrate; restore the adapted one.
+    if (target_bitrate_kbps > 0) {
+      apply_target_bitrate(*session, target_bitrate_kbps);
+    }
+
+    // With the default minimum FPS (0), a static screen gets a short refinement
+    // burst and then no frames at all. An explicit minimum FPS keeps the
+    // duplicate-frame stream. Before the first captured frame the dummy frame
+    // is always repeated so the client knows the host is alive.
+    const bool refine_static_screen = config::video.static_screen_refinement && config::video.minimum_fps_target <= 0.0;
+    productivity_video::StaticRefinementTracker refinement;
+    auto last_encode_time = std::chrono::steady_clock::now();
 
     {
       // Load a dummy image into the AVFrame to ensure we have something to encode
@@ -2799,11 +2893,18 @@ namespace video {
 
     while (true) {
       bool requested_idr_frame = false;
+      bool recovery_requested = false;
 
       while (invalidate_ref_frames_events->peek()) {
         if (auto frames = invalidate_ref_frames_events->pop(0ms)) {
           session->invalidate_ref_frames(frames->first, frames->second);
+          recovery_requested = true;
         }
+      }
+
+      if (auto bitrate_kbps = target_bitrate_events->try_pop()) {
+        target_bitrate_kbps = *bitrate_kbps;
+        apply_target_bitrate(*session, target_bitrate_kbps);
       }
 
       if (idr_events->peek()) {
@@ -2816,8 +2917,10 @@ namespace video {
       }
 
       std::optional<std::chrono::steady_clock::time_point> frame_timestamp;
+      bool idle_timeout = false;
 
-      // Encode at a minimum FPS to avoid image quality issues with static content
+      // Encode at a minimum FPS to avoid image quality issues with static content.
+      // `images` holds only the newest capture, so a busy encoder never sees stale frames.
       if (!requested_idr_frame || images->peek()) {
         if (auto img = images->pop(max_frametime)) {
           frame_timestamp = img->frame_timestamp;
@@ -2825,8 +2928,11 @@ namespace video {
             BOOST_LOG(error) << "Could not convert image"sv;
             return;
           }
+          refinement.on_real_frame();
         } else if (!images->running()) {
           break;
+        } else {
+          idle_timeout = true;
         }
       }
 
@@ -2844,12 +2950,24 @@ namespace video {
         break;
       }
 
-      if (encode(frame_nr++, *session, packets, channel_data, frame_timestamp)) {
-        BOOST_LOG(error) << "Could not encode video packet"sv;
-        return;
+      // The encode device still holds the last converted frame, so an idle
+      // encode re-encodes it. On a static screen, allow only the refinement
+      // burst at its spacing; reference-frame recovery always encodes.
+      auto encode_now = true;
+      if (idle_timeout && refine_static_screen && refinement.has_real_frame() && !recovery_requested) {
+        encode_now = std::chrono::steady_clock::now() - last_encode_time >= productivity_video::STATIC_REFINEMENT_INTERVAL &&
+                     refinement.on_idle_timeout();
       }
 
-      session->request_normal_frame();
+      if (encode_now) {
+        if (encode(frame_nr++, *session, packets, channel_data, frame_timestamp)) {
+          BOOST_LOG(error) << "Could not encode video packet"sv;
+          return;
+        }
+        last_encode_time = std::chrono::steady_clock::now();
+
+        session->request_normal_frame();
+      }
 
       // While streaming check to see if the mouse is present and enable Mouse Keys to force the cursor to appear
       // This is useful for KVM switch scenarios where mouse may disappear during streaming
@@ -3005,6 +3123,11 @@ namespace video {
       return std::nullopt;
     }
 
+    // A reinitialized encoder opens at the client bitrate; restore the adapted one.
+    if (ctx.target_bitrate_kbps > 0) {
+      apply_target_bitrate(*session, ctx.target_bitrate_kbps);
+    }
+
     encode_session.session = std::move(session);
 
     return encode_session;
@@ -3116,6 +3239,11 @@ namespace video {
           if (ctx->idr_events->peek()) {
             pos->session->request_idr_frame();
             ctx->idr_events->pop();
+          }
+
+          if (auto bitrate_kbps = ctx->target_bitrate_events->try_pop()) {
+            ctx->target_bitrate_kbps = *bitrate_kbps;
+            apply_target_bitrate(*pos->session, ctx->target_bitrate_kbps);
           }
 
           if (frame_captured && pos->session->convert(*captured_image)) {
@@ -3237,6 +3365,7 @@ namespace video {
     }
 
     int frame_nr = 1;
+    int target_bitrate_kbps = 0;
 
     auto touch_port_event = mail->event<input::touch_port_t>(mail::touch_port);
     auto hdr_event = mail->event<hdr_info_t>(mail::hdr);
@@ -3282,6 +3411,7 @@ namespace video {
 
       encode_run(
         frame_nr,
+        target_bitrate_kbps,
         mail,
         images,
         config,
@@ -3335,6 +3465,8 @@ namespace video {
         encoder,
         1,
         channel_data,
+        mail->event<int>(target_bitrate_mail),
+        0,
       });
 
       // Wait for join signal

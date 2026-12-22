@@ -41,6 +41,7 @@
 #include "network.h"
 #include "platform/common.h"
 #include "productivity_session.h"
+#include "productivity_video.h"
 #include "process.h"
 #include "stream.h"
 #include "sync.h"
@@ -65,6 +66,14 @@ constexpr int IDX_SET_RGB_LED = 14;  ///< Control-stream message index for set r
 constexpr int IDX_SET_ADAPTIVE_TRIGGERS = 15;  ///< Control-stream message index for set adaptive triggers.
 constexpr int IDX_SET_PLAYER_LEDS = 16;  ///< Control-stream message index for set player indicator LEDs.
 constexpr int IDX_CLIPBOARD = 17;  ///< Control-stream message index for native clipboard data.
+
+/**
+ * @brief Client-to-host per-frame FEC status (moonlight-common-c `SS_FRAME_FEC_PTYPE`).
+ *
+ * Moonlight sends it for every frame that lost packets. It shares its value
+ * with the host-to-client RGB LED message; the two travel in opposite directions.
+ */
+constexpr std::uint16_t SS_FRAME_FEC_STATUS_TYPE = 0x5502;
 
 static const std::array<short, 18> packetTypes = {
   0x0305,  // Start A
@@ -719,6 +728,10 @@ namespace stream {
 
       safe::mail_raw_t::event_t<bool> idr_events;  ///< Event requesting an instantaneous decoder refresh frame.
       safe::mail_raw_t::event_t<std::pair<int64_t, int64_t>> invalidate_ref_frames_events;  ///< Event carrying the reference-frame range to invalidate.
+      safe::mail_raw_t::event_t<int> target_bitrate_events;  ///< Event carrying a new encoder bitrate in kbps.
+
+      std::optional<productivity_video::BitrateController> bitrate_controller;  ///< Loss-driven bitrate policy; set when adaptive bitrate is enabled. Control thread only.
+      std::chrono::steady_clock::time_point loss_window_start;  ///< Start of the current loss-free window. Control thread only.
 
       std::unique_ptr<platf::deinit_t> qos;  ///< Lifetime guard for video-socket QoS configuration.
     } video;  ///< Video worker thread state for the active stream.
@@ -1403,6 +1416,49 @@ namespace stream {
     return 0;
   }
 
+  /**
+   * @brief Feed one loss report to the session's bitrate controller and forward any new bitrate to the encoder.
+   *
+   * @param session Session that received the report.
+   * @param loss_count Frames lost in the reported interval.
+   * @param interval_ms Length of the reported interval in milliseconds.
+   * @param now Time the report was processed.
+   */
+  void apply_loss_report(session_t *session, std::int64_t loss_count, std::int64_t interval_ms, std::chrono::steady_clock::time_point now) {
+    auto &controller = session->video.bitrate_controller;
+    if (!controller) {
+      return;
+    }
+    if (loss_count > 0) {
+      session->video.loss_window_start = now;
+    }
+    if (auto kbps = controller->on_loss_report(loss_count, interval_ms, now)) {
+      BOOST_LOG(info) << "Adaptive bitrate: "sv << (loss_count > 0 ? "frame loss, lowering"sv : "clean link, raising"sv)
+                      << " video bitrate to "sv << *kbps << " Kbps ("sv << controller->target_kbps() << " Kbps requested)"sv;
+      session->video.target_bitrate_events->raise(*kbps);
+    }
+  }
+
+  /**
+   * @brief Report a loss-free window to the bitrate controller once per second.
+   *
+   * Moonlight reports only frames that lost packets, so silence means a clean link.
+   *
+   * @param session Connected session.
+   * @param now Current time.
+   */
+  void tick_loss_window(session_t *session, std::chrono::steady_clock::time_point now) {
+    if (!session->video.bitrate_controller) {
+      return;
+    }
+    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(now - session->video.loss_window_start);
+    if (elapsed < 1s) {
+      return;
+    }
+    session->video.loss_window_start = now;
+    apply_loss_report(session, 0, elapsed.count(), now);
+  }
+
   int send_clipboard_message(session_t *session, control_server_t *server, const std::string_view &plaintext) {
     constexpr auto max_plaintext_size = ProductivityClipboard::MAX_ENVELOPED_FRAME_BYTES;
     if (!session->control.peer || plaintext.size() > max_plaintext_size) {
@@ -1437,11 +1493,17 @@ namespace stream {
     });
 
     server->map(packetTypes[IDX_LOSS_STATS], [&](session_t *session, const std::string_view &payload) {
-      auto stats = (int32_t *) payload.data();
-      auto count = stats[0];
-      std::chrono::milliseconds t {stats[1]};
+      std::array<std::int32_t, 4> stats;
+      if (payload.size() < sizeof(stats)) {
+        BOOST_LOG(warning) << "Control: runt loss stats message ("sv << payload.size() << " bytes)"sv;
+        return;
+      }
+      std::memcpy(stats.data(), payload.data(), sizeof(stats));
 
-      auto lastGoodFrame = stats[3];
+      auto count = util::endian::little(stats[0]);
+      std::chrono::milliseconds t {util::endian::little(stats[1])};
+
+      auto lastGoodFrame = util::endian::little(stats[3]);
 
       BOOST_LOG(verbose)
         << "type [IDX_LOSS_STATS]"sv << std::endl
@@ -1450,6 +1512,33 @@ namespace stream {
         << "time in milli since last report [" << t.count() << ']' << std::endl
         << "last good frame [" << lastGoodFrame << ']' << std::endl
         << "---end stats---";
+
+      apply_loss_report(session, count, t.count(), std::chrono::steady_clock::now());
+    });
+
+    server->map(SS_FRAME_FEC_STATUS_TYPE, [](session_t *session, const std::string_view &payload) {
+      // Packed big-endian SS_FRAME_FEC_STATUS: totalDataPackets at offset 10,
+      // receivedDataPackets at 14 and receivedParityPackets at 16.
+      constexpr std::size_t fec_status_size = 21;
+      if (payload.size() < fec_status_size) {
+        BOOST_LOG(warning) << "Control: runt frame FEC status message ("sv << payload.size() << " bytes)"sv;
+        return;
+      }
+      const auto be16 = [&payload](std::size_t offset) {
+        return static_cast<std::uint16_t>((static_cast<std::uint8_t>(payload[offset]) << 8) | static_cast<std::uint8_t>(payload[offset + 1]));
+      };
+      const auto total_data = be16(10);
+      const auto received = be16(14) + be16(16);
+
+      BOOST_LOG(verbose) << "type [SS_FRAME_FEC_STATUS] data "sv << total_data << " received "sv << received;
+
+      // FEC-recovered frames are not loss: the client displayed them intact.
+      if (received >= total_data) {
+        return;
+      }
+      const auto now = std::chrono::steady_clock::now();
+      const auto interval = std::chrono::duration_cast<std::chrono::milliseconds>(now - session->video.loss_window_start);
+      apply_loss_report(session, 1, std::max<std::int64_t>(interval.count(), 1), now);
     });
 
     server->map(packetTypes[IDX_REQUEST_IDR_FRAME], [&](session_t *session, const std::string_view &payload) {
@@ -1645,6 +1734,8 @@ namespace stream {
               });
               clipboard_has_pending_output |= session->clipboard->hasPendingOutput();
             }
+
+            tick_loss_window(session, now);
           }
 
           ++pos;
@@ -2665,7 +2756,8 @@ namespace stream {
       session.control.expected_peer_address = addr_string;
 
 #ifdef _WIN32
-      if ((session.config.mlFeatureFlags & ML_FF_CLIPBOARD_V1) &&
+      if (config::input.clipboard_sync &&
+          (session.config.mlFeatureFlags & ML_FF_CLIPBOARD_V1) &&
           session.config.controlProtocolType == 13 &&
           (session.config.encryptionFlagsEnabled & SS_ENC_CONTROL_V2)) {
         session.clipboard = std::make_unique<ProductivityClipboard>();
@@ -2737,6 +2829,11 @@ namespace stream {
 
       session->video.idr_events = mail->event<bool>(mail::idr);
       session->video.invalidate_ref_frames_events = mail->event<std::pair<int64_t, int64_t>>(mail::invalidate_ref_frames);
+      session->video.target_bitrate_events = mail->event<int>(video::target_bitrate_mail);
+      if (config::video.adaptive_bitrate) {
+        session->video.bitrate_controller.emplace(config.monitor.bitrate);
+        session->video.loss_window_start = std::chrono::steady_clock::now();
+      }
       session->video.lowseq = 0;
       session->video.ping_payload = launch_session.av_ping_payload;
       if (config.encryptionFlagsEnabled & SS_ENC_VIDEO) {

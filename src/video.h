@@ -159,6 +159,13 @@ namespace video {
   using img_event_t = std::shared_ptr<safe::event_t<std::shared_ptr<platf::img_t>>>;
 
   /**
+   * @brief Session mail id of the `int` event that carries a new target bitrate in kbps.
+   *
+   * The stream control thread raises it; the encode thread applies the latest value before its next frame.
+   */
+  inline constexpr std::string_view target_bitrate_mail {"video_target_bitrate"};
+
+  /**
    * @brief FFmpeg software encode device used when no hardware frames are required.
    */
   class avcodec_software_encode_device_t: public platf::avcodec_encode_device_t {
@@ -552,6 +559,16 @@ namespace video {
      * @param last_frame Last frame.
      */
     virtual void invalidate_ref_frames(int64_t first_frame, int64_t last_frame) = 0;
+
+    /**
+     * @brief Change the encoder bitrate without a new IDR frame or encoder reset.
+     *
+     * @param bitrate_kbps New bitrate in kbps, in the same units as `config_t::bitrate`.
+     * @return `true` when the encoder accepted the new bitrate.
+     */
+    virtual bool set_bitrate([[maybe_unused]] int bitrate_kbps) {
+      return false;
+    }
   };
 
   // encoders

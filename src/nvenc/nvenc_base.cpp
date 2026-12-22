@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdint>
 #include <cstring>
 #include <format>
 #include <string_view>
@@ -180,6 +181,22 @@ namespace {
     return "Unknown";
   }
 
+  /**
+   * @brief Size the VBV buffer to one frame at the given bitrate, plus the configured increase.
+   *
+   * @param bitrate_bps Target bitrate in bits per second.
+   * @param framerate Requested framerate.
+   * @param vbv_percentage_increase Extra VBV size in percent.
+   * @return VBV buffer size in bits.
+   */
+  std::uint32_t one_frame_vbv_size(std::uint32_t bitrate_bps, std::uint32_t framerate, int vbv_percentage_increase) {
+    auto size = bitrate_bps / std::max<std::uint32_t>(framerate, 1);
+    if (vbv_percentage_increase > 0) {
+      size += size * static_cast<std::uint32_t>(vbv_percentage_increase) / 100;
+    }
+    return size;
+  }
+
 }  // namespace
 
 namespace NVENC_NAMESPACE {
@@ -273,11 +290,11 @@ namespace NVENC_NAMESPACE {
 
     enc_config.rcParams.enableAQ = config.adaptive_quantization;
     enc_config.rcParams.averageBitRate = client_config.bitrate * 1000;
-    if (get_encoder_cap(encode_guid, NV_ENC_CAPS_SUPPORT_CUSTOM_VBV_BUF_SIZE)) {
-      enc_config.rcParams.vbvBufferSize = client_config.bitrate * 1000 / client_config.framerate;
-      if (config.vbv_percentage_increase > 0) {
-        enc_config.rcParams.vbvBufferSize += enc_config.rcParams.vbvBufferSize * config.vbv_percentage_increase / 100;
-      }
+    reconfig_state.framerate = static_cast<std::uint32_t>(client_config.framerate);
+    reconfig_state.vbv_percentage_increase = config.vbv_percentage_increase;
+    reconfig_state.custom_vbv = get_encoder_cap(encode_guid, NV_ENC_CAPS_SUPPORT_CUSTOM_VBV_BUF_SIZE) != 0;
+    if (reconfig_state.custom_vbv) {
+      enc_config.rcParams.vbvBufferSize = one_frame_vbv_size(enc_config.rcParams.averageBitRate, reconfig_state.framerate, config.vbv_percentage_increase);
     }
   }
 
@@ -670,6 +687,9 @@ namespace NVENC_NAMESPACE {
     if (!initialize_encoder_resources(init_params)) {
       return false;
     }
+    reconfig_state.init_params = init_params;
+    reconfig_state.init_params.encodeConfig = nullptr;
+    reconfig_state.encode_config = enc_config;
 
     auto frame_size_format = stat_trackers::two_digits_after_decimal();
     BOOST_LOG(debug) << "NvEnc: requested encoded frame size "
@@ -710,6 +730,7 @@ namespace NVENC_NAMESPACE {
 
     encoder_state = {};
     encoder_params = {};
+    reconfig_state = {};
   }
 
   ::nvenc::nvenc_encoded_frame nvenc_base::encode_frame(uint64_t frame_index, bool force_idr) {
@@ -830,6 +851,38 @@ namespace NVENC_NAMESPACE {
       }
     }
 
+    return true;
+  }
+
+  bool nvenc_base::set_bitrate(int bitrate_kbps) {
+    if (!encoder || bitrate_kbps <= 0 || reconfig_state.init_params.version == 0) {
+      return false;
+    }
+
+    // The NVENC rate-control fields are 32-bit bits per second.
+    const auto bitrate_bps = static_cast<std::uint32_t>(std::min<std::uint64_t>(static_cast<std::uint64_t>(bitrate_kbps) * 1000, UINT32_MAX));
+
+    NV_ENC_CONFIG enc_config = reconfig_state.encode_config;
+    enc_config.rcParams.averageBitRate = bitrate_bps;
+    enc_config.rcParams.maxBitRate = bitrate_bps;  // Ignored in CBR; kept consistent for VBR presets.
+    if (reconfig_state.custom_vbv) {
+      enc_config.rcParams.vbvBufferSize = one_frame_vbv_size(bitrate_bps, reconfig_state.framerate, reconfig_state.vbv_percentage_increase);
+    }
+
+    NV_ENC_RECONFIGURE_PARAMS reconfig_params {};
+    reconfig_params.version = NV_ENC_RECONFIGURE_PARAMS_VER;
+    reconfig_params.reInitEncodeParams = reconfig_state.init_params;
+    reconfig_params.reInitEncodeParams.encodeConfig = &enc_config;
+    reconfig_params.resetEncoder = 0;
+    reconfig_params.forceIDR = 0;
+
+    if (nvenc_failed(nvenc->nvEncReconfigureEncoder(encoder, &reconfig_params))) {
+      BOOST_LOG(error) << "NvEnc: NvEncReconfigureEncoder() failed: " << last_nvenc_error_string;
+      return false;
+    }
+
+    reconfig_state.encode_config = enc_config;
+    BOOST_LOG(debug) << "NvEnc: bitrate reconfigured to " << bitrate_kbps << " Kbps";
     return true;
   }
 
