@@ -984,9 +984,9 @@ TEST_F(NativeClipboardTest, SnapshotAboveInMemoryLimitUsesTempFile) {
   Outbox echo;
   ASSERT_TRUE(attach(receiver, echo));
   EXPECT_FALSE(receiver.applyRemoteBuffer(productivity::clipboard::kSnapshotFormatId, packet->bytes));
-  const auto small = snapshotWire({{1, text}});
-  EXPECT_FALSE(receiver.applyRemoteBuffer(productivity::clipboard::kFileArchiveFormatId, small));
-  EXPECT_FALSE(receiver.applyRemoteBuffer(productivity::clipboard::kSnapshotFormatId, Bytes(small.begin(), small.begin() + 31)));
+  const auto tinySnapshot = snapshotWire({{1, text}});
+  EXPECT_FALSE(receiver.applyRemoteBuffer(productivity::clipboard::kFileArchiveFormatId, tinySnapshot));
+  EXPECT_FALSE(receiver.applyRemoteBuffer(productivity::clipboard::kSnapshotFormatId, Bytes(tinySnapshot.begin(), tinySnapshot.begin() + 31)));
   std::this_thread::sleep_for(std::chrono::milliseconds(150));
   EXPECT_FALSE(getBytes(CF_UNICODETEXT).has_value());
   receiver.stop();
@@ -1022,6 +1022,82 @@ TEST_F(NativeClipboardTest, DiskAndMemoryTransfersApplyInArrivalOrder) {
   EXPECT_EQ(received.inMemoryApplies, 1u);
   EXPECT_EQ(received.bytesReceived, firstWire.size() + secondWire.size());
   EXPECT_EQ(received.lastPayloadBytes, secondWire.size());
+  EXPECT_EQ(received.captureCount, 0u);
+}
+
+TEST_F(NativeClipboardTest, SvgAndXmlSpreadsheetRoundTripInMemoryWithoutEcho) {
+  const UINT svg = RegisterClipboardFormatW(L"image/svg+xml");
+  const UINT spreadsheet = RegisterClipboardFormatW(L"XML Spreadsheet");
+  ASSERT_NE(svg, 0u);
+  ASSERT_NE(spreadsheet, 0u);
+  const auto text = wideBytes(L"Cell A1\tCell B1 \u03bb");
+  const std::string_view svgSource =
+    "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"8\" height=\"8\">"
+    "<rect width=\"8\" height=\"8\" fill=\"#76b900\"/></svg>";
+  const std::string_view spreadsheetSource =
+    "<?xml version=\"1.0\"?>\r\n"
+    "<Workbook xmlns=\"urn:schemas-microsoft-com:office:spreadsheet\" "
+    "xmlns:ss=\"urn:schemas-microsoft-com:office:spreadsheet\">"
+    "<Worksheet ss:Name=\"Sheet1\"><Table><Row>"
+    "<Cell><Data ss:Type=\"String\">Cell A1</Data></Cell>"
+    "<Cell ss:Formula=\"=1+1\"><Data ss:Type=\"Number\">2</Data></Cell>"
+    "</Row></Table></Worksheet></Workbook>";
+  const Bytes svgBytes(svgSource.begin(), svgSource.end());
+  const Bytes spreadsheetBytes(spreadsheetSource.begin(), spreadsheetSource.end());
+  // Capture walks the format table in kind order: text, SVG, XML Spreadsheet.
+  const auto expectedWire = snapshotWire({{1, text}, {8, svgBytes}, {9, spreadsheetBytes}});
+  ASSERT_LE(expectedWire.size(), productivity::clipboard::kInMemoryStagingMaxBytes);
+
+  MissingTempDirectory noTemp;
+  ASSERT_TRUE(noTemp.active());
+
+  Manager source;
+  Outbox outbound;
+  BufferOutbox outboundBuffers;
+  ASSERT_TRUE(attachWithBuffer(source, outbound, outboundBuffers));
+  {
+    ClipboardGuard clipboard;
+    ASSERT_TRUE(clipboard.open);
+    ASSERT_TRUE(EmptyClipboard());
+    ASSERT_TRUE(setBytes(CF_UNICODETEXT, text));
+    ASSERT_TRUE(setBytes(svg, svgBytes));
+    ASSERT_TRUE(setBytes(spreadsheet, spreadsheetBytes));
+  }
+  const auto packet = outboundBuffers.take();
+  ASSERT_TRUE(packet.has_value());
+  ASSERT_EQ(packet->format, productivity::clipboard::kSnapshotFormatId);
+  EXPECT_EQ(packet->bytes, expectedWire);
+  source.stop();
+  EXPECT_FALSE(outbound.available());
+
+  const auto sent = source.telemetry();
+  EXPECT_EQ(sent.captureCount, 1u);
+  EXPECT_GE(sent.inMemoryCaptures, 1u);
+  EXPECT_EQ(sent.diskCaptures, 0u);
+  EXPECT_EQ(sent.bytesSent, expectedWire.size());
+  ASSERT_TRUE(clearClipboard());
+
+  Manager receiver;
+  Outbox echo;
+  BufferOutbox echoBuffers;
+  ASSERT_TRUE(attachWithBuffer(receiver, echo, echoBuffers));
+  ASSERT_TRUE(receiver.applyRemoteBuffer(productivity::clipboard::kSnapshotFormatId, packet->bytes));
+  ASSERT_TRUE(waitUntil([spreadsheet, &spreadsheetBytes] {
+    return getBytes(spreadsheet) == std::optional<Bytes> {spreadsheetBytes};
+  }));
+  EXPECT_EQ(getBytes(CF_UNICODETEXT), std::optional<Bytes> {text});
+  EXPECT_EQ(getBytes(svg), std::optional<Bytes> {svgBytes});
+  EXPECT_EQ(getBytes(spreadsheet), std::optional<Bytes> {spreadsheetBytes});
+  std::this_thread::sleep_for(std::chrono::milliseconds(150));
+  EXPECT_FALSE(echo.available());
+  EXPECT_FALSE(echoBuffers.available());
+  receiver.stop();
+
+  const auto received = receiver.telemetry();
+  EXPECT_EQ(received.applyCount, 1u);
+  EXPECT_GE(received.inMemoryApplies, 1u);
+  EXPECT_EQ(received.diskApplies, 0u);
+  EXPECT_EQ(received.bytesReceived, expectedWire.size());
   EXPECT_EQ(received.captureCount, 0u);
 }
 } // namespace

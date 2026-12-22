@@ -50,7 +50,7 @@ constexpr UINT kMessageStop = WM_APP + 2;
 constexpr UINT_PTR kCaptureTimer = 1;
 constexpr UINT kCaptureDelayMs = 50;
 constexpr std::size_t kIoChunk = 1024 * 1024;
-constexpr std::size_t kMaxRepresentations = 7;
+constexpr std::size_t kMaxRepresentations = 9;
 constexpr std::size_t kMaxFileEntries = 256;
 constexpr std::size_t kMaxPathDepth = 32;
 constexpr std::size_t kMaxRelativePathBytes = 1024;
@@ -69,6 +69,10 @@ constexpr std::uint32_t kDibKind = 4;
 constexpr std::uint32_t kPngKind = 5;
 constexpr std::uint32_t kJpegKind = 6;
 constexpr std::uint32_t kJfifKind = 7;
+// Kinds 8 and 9 are RC5 additions. Older peers reject snapshots that carry
+// them, so a snapshot with either kind needs RC5 on both ends.
+constexpr std::uint32_t kSvgKind = 8;
+constexpr std::uint32_t kXmlSpreadsheetKind = 9;
 
 constexpr std::uint32_t kRegularFileKind = 1;
 constexpr std::uint32_t kDirectoryKind = 2;
@@ -1113,8 +1117,9 @@ bool parseRepresentationHeader(
     std::uint32_t &kind, std::size_t &size) {
   kind = load32(header.data());
   const std::uint64_t declared = load64(header.data() + 8);
-  if (load32(header.data() + 4) != 0 || kind < kTextKind || kind > kJfifKind ||
-      declared == 0 || declared > remaining || declared > SIZE_MAX) {
+  if (load32(header.data() + 4) != 0 || kind < kTextKind ||
+      kind > kXmlSpreadsheetKind || declared == 0 || declared > remaining ||
+      declared > SIZE_MAX) {
     return false;
   }
   for (const RepresentationView &view : prior) {
@@ -2336,7 +2341,10 @@ struct Manager::Impl {
                    {CF_DIB, kDibKind},
                    {RegisterClipboardFormatW(L"PNG"), kPngKind},
                    {RegisterClipboardFormatW(L"JPEG"), kJpegKind},
-                   {RegisterClipboardFormatW(L"JFIF"), kJfifKind}}};
+                   {RegisterClipboardFormatW(L"JFIF"), kJfifKind},
+                   {RegisterClipboardFormatW(L"image/svg+xml"), kSvgKind},
+                   {RegisterClipboardFormatW(L"XML Spreadsheet"),
+                    kXmlSpreadsheetKind}}};
     for (const FormatMap &map : formatMaps) {
       if (map.clipboardFormat == 0) {
         reportStartFailure("register-clipboard-format", GetLastError());

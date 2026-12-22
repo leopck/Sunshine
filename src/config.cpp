@@ -798,7 +798,9 @@ namespace config {
     },  // display_device
 
     0,  // max_bitrate
-    0  // minimum_fps_target (0 = framerate)
+    0,  // minimum_fps_target (0 = framerate)
+    true,  // adaptive_bitrate
+    true  // static_screen_refinement
   };
 
   /**
@@ -869,6 +871,7 @@ namespace config {
     true,  // always send scancodes
     true,  // high resolution scrolling
     true,  // native pen/touch support
+    true,  // clipboard_sync
   };
 
   sunshine_t::updates_t::updates_t():
@@ -1884,6 +1887,8 @@ namespace config {
 
     int_f(vars, "max_bitrate", video.max_bitrate);
     double_between_f(vars, "minimum_fps_target", video.minimum_fps_target, {0.0, 1000.0});
+    bool_f(vars, "adaptive_bitrate", video.adaptive_bitrate);
+    bool_f(vars, "static_screen_refinement", video.static_screen_refinement);
 
     path_f(vars, "pkey", nvhttp.pkey);
     path_f(vars, "cert", nvhttp.cert);
@@ -2024,6 +2029,7 @@ namespace config {
 
     bool_f(vars, "high_resolution_scrolling", input.high_resolution_scrolling);
     bool_f(vars, "native_pen_touch", input.native_pen_touch);
+    bool_f(vars, "clipboard_sync", input.clipboard_sync);
 
     // Both flags can affect which release gets installed. Keep legacy numeric shorthand out of update decisions.
     const auto update_flag = [](std::string &value) {

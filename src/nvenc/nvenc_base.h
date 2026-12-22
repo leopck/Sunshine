@@ -92,6 +92,8 @@ namespace NVENC_NAMESPACE {
      */
     bool invalidate_ref_frames(uint64_t first_frame, uint64_t last_frame) override;
 
+    bool set_bitrate(int bitrate_kbps) override;
+
   protected:
     /**
      * @brief Required. Used for loading NvEnc library and setting `nvenc` variable with `NvEncodeAPICreateInstance()`.
@@ -345,6 +347,17 @@ namespace NVENC_NAMESPACE {
     ) const;
 
     NV_ENC_OUTPUT_PTR output_bitstream = nullptr;
+
+    /**
+     * @brief Parameters the encoder was initialized with, kept for nvEncReconfigureEncoder().
+     */
+    struct {
+      NV_ENC_INITIALIZE_PARAMS init_params;  ///< Initialization parameters; `encodeConfig` is re-pointed at `encode_config` on use.
+      NV_ENC_CONFIG encode_config;  ///< Current encoder configuration, including the last applied bitrate.
+      std::uint32_t framerate = 0;  ///< Requested framerate, used to size the VBV buffer.
+      int vbv_percentage_increase = 0;  ///< Configured VBV size increase in percent.
+      bool custom_vbv = false;  ///< Whether the VBV size was set explicitly rather than left to the driver.
+    } reconfig_state {};
 
     struct {
       uint64_t last_encoded_frame_index = 0;

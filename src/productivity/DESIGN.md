@@ -163,14 +163,29 @@ Kinds are:
 | 5 | Registered `PNG` | Exact PNG bytes |
 | 6 | Registered `JPEG` | Exact JPEG bytes |
 | 7 | Registered `JFIF` | Exact JFIF bytes |
+| 8 | Registered `image/svg+xml` | Exact SVG bytes (RC5) |
+| 9 | Registered `XML Spreadsheet` | Exact SpreadsheetML bytes (RC5) |
 
-A snapshot has one through seven unique kinds. Both JPEG names can coexist.
+A snapshot has one through nine unique kinds. Both JPEG names can coexist.
+
+Kinds 8 and 9 came in RC5, borrowed from RustDesk's clipboard format list.
+SVG keeps vector art from browsers and design tools. `XML Spreadsheet` keeps
+cell structure and formulas from Excel and LibreOffice beyond the HTML and
+RTF views. Compatibility:
+
+- A snapshot with only kinds 1-7 is byte-identical to RC3/RC4 and stays fully
+  compatible with RC3/RC4 peers.
+- A snapshot that carries kind 8 or 9 needs RC5 on both ends. An RC3/RC4
+  receiver rejects the unknown kind and drops the whole snapshot, so text
+  copied from Excel (which also offers `XML Spreadsheet`) does not reach it.
+
 Capture clones every supported representation that is present. It does not
 drop images or rich text when text is also present. If one secondary
 representation fails to clone or exceeds 64 MiB, it is skipped while valid
 representations still transfer. If combined snapshot size exceeds 64 MiB and a
 compressed image (PNG/JPEG/JFIF) is present, uncompressed `CF_DIB` is dropped
-first so the snapshot can still fit.
+first so the snapshot can still fit. SVG is not a compressed raster image and
+does not trigger this drop.
 
 `CF_HDROP` has priority. If it is present but invalid or cannot be staged, the
 module does not send the other representations as a fallback.
