@@ -7,11 +7,13 @@
 #include <algorithm>
 #include <atomic>
 #include <array>
+#include <cctype>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <deque>
 #include <mutex>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -21,15 +23,13 @@
   #ifdef _WIN32
     #include <io.h>
     #include <fcntl.h>
+    #include "platform/windows/misc.h"
+    #include <windows.h>
   #else
     #include <unistd.h>
   #endif
 
-  #include "platform/windows/misc.h"
   #include "productivity/clipboard.h"
-  #ifdef _WIN32
-    #include <windows.h>
-  #endif
 #endif
 
 namespace stream {
@@ -110,6 +110,44 @@ namespace stream {
     bool valid_format_size(std::uint32_t format, std::uint64_t size) {
       return (format == snapshot_format && size <= max_snapshot_bytes) ||
              (format == archive_format && size <= max_archive_bytes);
+    }
+
+    std::string_view trim_ascii(std::string_view text) {
+      while (!text.empty() && std::isspace(static_cast<unsigned char>(text.front()))) {
+        text.remove_prefix(1);
+      }
+      while (!text.empty() && std::isspace(static_cast<unsigned char>(text.back()))) {
+        text.remove_suffix(1);
+      }
+      return text;
+    }
+
+    bool ascii_iequals(std::string_view lhs, std::string_view rhs) {
+      if (lhs.size() != rhs.size()) {
+        return false;
+      }
+      for (std::size_t i = 0; i < lhs.size(); ++i) {
+        if (std::tolower(static_cast<unsigned char>(lhs[i])) !=
+            std::tolower(static_cast<unsigned char>(rhs[i]))) {
+          return false;
+        }
+      }
+      return true;
+    }
+
+    std::optional<ClipboardAcl> parse_acl_mode(std::string_view mode) {
+      if (ascii_iequals(mode, "off"sv) || ascii_iequals(mode, "none"sv) || mode == "0"sv) {
+        return ClipboardAcl::Off;
+      }
+      if (ascii_iequals(mode, "readonly"sv) || ascii_iequals(mode, "ro"sv) ||
+          ascii_iequals(mode, "host-to-client"sv)) {
+        return ClipboardAcl::HostToClientOnly;
+      }
+      if (ascii_iequals(mode, "full"sv) || ascii_iequals(mode, "rw"sv) ||
+          ascii_iequals(mode, "bidirectional"sv)) {
+        return ClipboardAcl::Bidirectional;
+      }
+      return std::nullopt;
     }
 
 #if defined(_WIN32) || defined(SUNSHINE_TESTS)
@@ -245,6 +283,7 @@ namespace stream {
 
     std::atomic<bool> running {false};
     std::atomic<bool> summary_logged {false};
+    ClipboardAcl acl = ClipboardAcl::Bidirectional;
     std::uint32_t next_id = 2;
     receive_t receive;
     std::mutex outgoing_mutex;
@@ -511,6 +550,10 @@ namespace stream {
         }
         return;
       }
+      if (acl != ClipboardAcl::Bidirectional) {
+        fail_receive(send, id, format, total, true);
+        return;
+      }
       if ((flags & ~(flag_start | flag_end)) || size > max_chunk_size) {
         fail_receive(send, id, format, total, flags & flag_end);
         return;
@@ -710,6 +753,56 @@ namespace stream {
     }
   };
 
+  ClipboardAcl resolve_clipboard_acl(bool global_enabled,
+                                     std::string_view acl_spec,
+                                     std::string_view client_name) {
+    if (!global_enabled) {
+      return ClipboardAcl::Off;
+    }
+
+    const auto target_client = trim_ascii(client_name);
+    std::optional<ClipboardAcl> exact_match;
+    std::optional<ClipboardAcl> wildcard_match;
+
+    std::size_t pos = 0;
+    while (pos <= acl_spec.size()) {
+      const auto sep = acl_spec.find_first_of(",;", pos);
+      const auto token = trim_ascii(
+        sep == std::string_view::npos ? acl_spec.substr(pos) : acl_spec.substr(pos, sep - pos)
+      );
+
+      if (!token.empty()) {
+        const auto eq = token.find('=');
+        if (eq != std::string_view::npos) {
+          const auto rule_name = trim_ascii(token.substr(0, eq));
+          const auto rule_mode = trim_ascii(token.substr(eq + 1));
+          if (!rule_name.empty()) {
+            if (const auto parsed = parse_acl_mode(rule_mode)) {
+              if (rule_name == "*"sv) {
+                wildcard_match = *parsed;
+              } else if (!target_client.empty() && ascii_iequals(rule_name, target_client)) {
+                exact_match = *parsed;
+              }
+            }
+          }
+        }
+      }
+
+      if (sep == std::string_view::npos) {
+        break;
+      }
+      pos = sep + 1;
+    }
+
+    if (exact_match.has_value()) {
+      return *exact_match;
+    }
+    if (wildcard_match.has_value()) {
+      return *wildcard_match;
+    }
+    return ClipboardAcl::Bidirectional;
+  }
+
   ProductivityClipboard::ProductivityClipboard():
       impl {std::make_unique<impl_t>()} {
   }
@@ -730,7 +823,13 @@ namespace stream {
 #endif
   }
 
-  void ProductivityClipboard::start(wake_fn_t wake) {
+  bool ProductivityClipboard::start(wake_fn_t wake,
+                                    ClipboardAcl acl,
+                                    bool allow_extended_formats) {
+    impl->acl = acl;
+    if (acl == ClipboardAcl::Off) {
+      return false;
+    }
     // Set before the clipboard worker starts; the worker only reads it.
     impl->wake = std::move(wake);
 #if defined(_WIN32) || defined(SUNSHINE_TESTS)
@@ -738,26 +837,37 @@ namespace stream {
 #ifndef SUNSHINE_TESTS
     if (active_manager) {
       BOOST_LOG(warning) << "Only one streaming session can share the host clipboard at a time"sv;
-      return;
+      return false;
     }
 #endif
+    productivity::clipboard::StartOptions options;
+    options.allowExtendedFormats = allow_extended_formats;
+    options.allowLocalCapture = true;
+    options.allowRemoteApply = (acl == ClipboardAcl::Bidirectional);
+
     impl->manager = std::make_unique<productivity::clipboard::Manager>();
     if (!impl->manager->start([this](std::uint32_t format, std::uint64_t total, int fd) {
           impl->enqueue(format, total, fd);
         }, []() {
+#ifdef _WIN32
           platf::syncThreadDesktop();
+#endif
         }, [](const char *stage, std::uint32_t nativeError) {
           BOOST_LOG(error) << "Windows clipboard startup failed at "sv << stage
                            << "; native error "sv << nativeError;
         }, [this](std::uint32_t format, std::vector<std::uint8_t> &&bytes) {
           return impl->enqueue_buffer(format, std::move(bytes));
-        })) {
+        }, options)) {
       BOOST_LOG(error) << "Failed to start the Windows clipboard monitor"sv;
       impl->manager.reset();
-      return;
+      return false;
     }
     active_manager = impl->manager.get();
     impl->running.store(true, std::memory_order_release);
+    return true;
+#else
+    (void) allow_extended_formats;
+    return false;
 #endif
   }
 
