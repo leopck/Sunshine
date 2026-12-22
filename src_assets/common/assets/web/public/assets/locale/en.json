@@ -192,6 +192,8 @@
     "channels_desc_2": "Some hardware encoders may have limitations that reduce performance with multiple streams.",
     "clipboard_sync": "Clipboard Sync",
     "clipboard_sync_desc": "Allow productivity clients to share the clipboard with this host. When disabled, Sunshine does not offer clipboard sync to clients.",
+    "clipboard_client_acl": "Clipboard Client ACL",
+    "clipboard_client_acl_desc": "Per-client clipboard access rules as comma- or semicolon-separated Name=mode entries (off, readonly, or full; * matches unmatched clients). Exact client names override *.",
     "coder_cabac": "cabac -- context adaptive binary arithmetic coding - higher quality",
     "coder_cavlc": "cavlc -- context adaptive variable-length coding - faster decode",
     "configuration": "Configuration",

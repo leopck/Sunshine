@@ -71,6 +71,7 @@ namespace {
   struct FakeManagerState {
     productivity::clipboard::SendCallback send;
     productivity::clipboard::SendBufferCallback send_buffer;
+    productivity::clipboard::StartOptions options;
   };
 
   std::unordered_map<productivity::clipboard::Manager *, FakeManagerState> fake_managers;
@@ -115,9 +116,11 @@ namespace productivity::clipboard {
   }
 
   bool Manager::start(SendCallback send, DesktopSyncCallback,
-                      StartDiagnosticCallback, SendBufferCallback send_buffer) {
+                      StartDiagnosticCallback, SendBufferCallback send_buffer,
+                      StartOptions options) {
     fake_managers[this].send = std::move(send);
     fake_managers[this].send_buffer = std::move(send_buffer);
+    fake_managers[this].options = options;
     last_started_manager = this;
     return true;
   }
@@ -699,4 +702,168 @@ TEST(ProductivityClipboardTests, WakesOnEnqueueAndCountsPassesChunksAndStalls) {
 
   sender.stop();
   fake_managers.erase(outgoing_manager);
+}
+
+TEST(ProductivityClipboardTests, ResolveClipboardAclRules) {
+  using stream::ClipboardAcl;
+  using stream::resolve_clipboard_acl;
+
+  // Global disable overrides every ACL rule.
+  EXPECT_EQ(resolve_clipboard_acl(false, "", "WorkLaptop"), ClipboardAcl::Off);
+  EXPECT_EQ(resolve_clipboard_acl(false, "*=full, WorkLaptop=bidirectional", "WorkLaptop"), ClipboardAcl::Off);
+
+  // Empty spec or unmatched client without wildcard falls back to Bidirectional.
+  EXPECT_EQ(resolve_clipboard_acl(true, "", "WorkLaptop"), ClipboardAcl::Bidirectional);
+  EXPECT_EQ(resolve_clipboard_acl(true, "OtherClient=off", "WorkLaptop"), ClipboardAcl::Bidirectional);
+
+  // Exact client match wins over wildcard regardless of rule order, case, or whitespace.
+  EXPECT_EQ(resolve_clipboard_acl(true, "*=off, WorkLaptop=readonly", "worklaptop"), ClipboardAcl::HostToClientOnly);
+  EXPECT_EQ(resolve_clipboard_acl(true, "  WorkLaptop = FULL ; * = off ", "WORKLAPTOP"), ClipboardAcl::Bidirectional);
+  EXPECT_EQ(resolve_clipboard_acl(true, "* = ro ; Guest = 0 ; Admin = rw", "guest"), ClipboardAcl::Off);
+  EXPECT_EQ(resolve_clipboard_acl(true, "* = ro ; Guest = 0 ; Admin = rw", "ADMIN"), ClipboardAcl::Bidirectional);
+  EXPECT_EQ(resolve_clipboard_acl(true, "* = ro ; Guest = 0 ; Admin = rw", "Unknown"), ClipboardAcl::HostToClientOnly);
+
+  // Mode aliases, semicolon/comma delimiters, and ignored malformed entries.
+  const std::string_view spec =
+    " ; Alpha = NONE, Beta=host-to-client ; Gamma = BiDirectional ; "
+    "MalformedNoEquals, =off, Delta=unknown_mode, *=RO ";
+  EXPECT_EQ(resolve_clipboard_acl(true, spec, "alpha"), ClipboardAcl::Off);
+  EXPECT_EQ(resolve_clipboard_acl(true, spec, "BETA"), ClipboardAcl::HostToClientOnly);
+  EXPECT_EQ(resolve_clipboard_acl(true, spec, "gamma"), ClipboardAcl::Bidirectional);
+  EXPECT_EQ(resolve_clipboard_acl(true, spec, "delta"), ClipboardAcl::HostToClientOnly);
+  EXPECT_EQ(resolve_clipboard_acl(true, spec, ""), ClipboardAcl::HostToClientOnly);
+}
+
+TEST(ProductivityClipboardTests, StartAppliesAclAndExtendedFormatsOptions) {
+  {
+    last_started_manager = nullptr;
+    stream::ProductivityClipboard disabled;
+    EXPECT_FALSE(disabled.start({}, stream::ClipboardAcl::Off, true));
+    EXPECT_EQ(last_started_manager, nullptr);
+  }
+
+  {
+    last_started_manager = nullptr;
+    stream::ProductivityClipboard readonly;
+    EXPECT_TRUE(readonly.start({}, stream::ClipboardAcl::HostToClientOnly, false));
+    ASSERT_NE(last_started_manager, nullptr);
+    const auto opts = fake_managers[last_started_manager].options;
+    EXPECT_FALSE(opts.allowExtendedFormats);
+    EXPECT_TRUE(opts.allowLocalCapture);
+    EXPECT_FALSE(opts.allowRemoteApply);
+    readonly.stop();
+    fake_managers.erase(last_started_manager);
+  }
+
+  {
+    last_started_manager = nullptr;
+    stream::ProductivityClipboard full;
+    EXPECT_TRUE(full.start({}, stream::ClipboardAcl::Bidirectional, true));
+    ASSERT_NE(last_started_manager, nullptr);
+    const auto opts = fake_managers[last_started_manager].options;
+    EXPECT_TRUE(opts.allowExtendedFormats);
+    EXPECT_TRUE(opts.allowLocalCapture);
+    EXPECT_TRUE(opts.allowRemoteApply);
+    full.stop();
+    fake_managers.erase(last_started_manager);
+  }
+}
+
+TEST(ProductivityClipboardTests, HostToClientOnlyRejectsInboundDataWhileAllowingOutboundAcks) {
+  stream::ProductivityClipboard host;
+  ASSERT_TRUE(host.start({}, stream::ClipboardAcl::HostToClientOnly, true));
+  auto *host_manager = last_started_manager;
+  ASSERT_NE(host_manager, nullptr);
+
+  descriptor_applies = 0;
+  buffer_applies = 0;
+  last_received_payload.clear();
+
+  std::vector<std::string> replies;
+  const stream::ProductivityClipboard::send_fn_t record_reply = [&](const std::string_view &frame) {
+    replies.emplace_back(frame);
+    return 0;
+  };
+
+  // Inbound client data packets must be rejected with flag_abort and never applied.
+  auto single_chunk = packet(1, 3, 101, 1, 4, 0);
+  single_chunk.insert(single_chunk.end(), {'t', 'e', 's', 't'});
+  host.handlePacket(view(single_chunk), record_reply);
+  ASSERT_EQ(replies.size(), 1U);
+  EXPECT_EQ(packetFlags(replies.back()), 8U);
+  EXPECT_EQ(packetId(replies.back()), 101U);
+
+  auto start_chunk = packet(1, 1, 103, 1, 32, 0);
+  start_chunk.insert(start_chunk.end(), 16, 0x42);
+  host.handlePacket(view(start_chunk), record_reply);
+  ASSERT_EQ(replies.size(), 2U);
+  EXPECT_EQ(packetFlags(replies.back()), 8U);
+  EXPECT_EQ(packetId(replies.back()), 103U);
+
+  auto cont_chunk = packet(1, 0, 103, 1, 32, 16);
+  cont_chunk.insert(cont_chunk.end(), 16, 0x43);
+  host.handlePacket(view(cont_chunk), record_reply);
+  ASSERT_EQ(replies.size(), 3U);
+  EXPECT_EQ(packetFlags(replies.back()), 8U);
+  EXPECT_EQ(packetId(replies.back()), 103U);
+
+  EXPECT_EQ(descriptor_applies, 0U);
+  EXPECT_EQ(buffer_applies, 0U);
+  EXPECT_TRUE(last_received_payload.empty());
+
+  // Outbound host->client multi-window transfer still processes client ACKs normally.
+  const auto outbound = patternPayload(1536 * 1024 + 19, 29);
+  const int fd = temporaryDescriptor(outbound);
+  ASSERT_GE(fd, 0);
+  fake_managers[host_manager].send(1, outbound.size(), fd);
+
+  std::size_t frames_sent = 0;
+  std::uint32_t outbound_id = 0;
+  const stream::ProductivityClipboard::send_fn_t count_outbound = [&](const std::string_view &frame) {
+    if (frames_sent == 0) {
+      outbound_id = packetId(frame);
+    }
+    ++frames_sent;
+    return 0;
+  };
+  for (int pass = 0; pass < 128 && host.hasPendingOutput(); ++pass) {
+    host.pump(count_outbound);
+  }
+  // Flight window (1 MiB = 64 x 16 KiB) fills and stalls until client ACKs arrive.
+  EXPECT_EQ(frames_sent, 64U);
+  EXPECT_FALSE(host.hasPendingOutput());
+
+  const auto ack_half = packet(1, 4, outbound_id, 1, outbound.size(), 1024 * 1024);
+  host.handlePacket(view(ack_half), record_reply);
+  EXPECT_EQ(replies.size(), 3U);  // ACK must not emit an abort reply.
+  EXPECT_TRUE(host.hasPendingOutput());
+
+  for (int pass = 0; pass < 128 && host.hasPendingOutput(); ++pass) {
+    host.pump(count_outbound);
+  }
+  EXPECT_FALSE(host.hasPendingOutput());
+  EXPECT_EQ(frames_sent, 97U);  // 96 full 16 KiB chunks + 1 trailing 19-byte chunk.
+  EXPECT_EQ(host.telemetry().transfers_sent, 1U);
+
+  // Client abort for a subsequent outbound transfer is also honored.
+  const auto second = patternPayload(1536 * 1024, 31);
+  const int fd2 = temporaryDescriptor(second);
+  ASSERT_GE(fd2, 0);
+  fake_managers[host_manager].send(1, second.size(), fd2);
+  std::uint32_t second_id = 0;
+  host.pump([&](const std::string_view &frame) {
+    if (second_id == 0) {
+      second_id = packetId(frame);
+    }
+    return 0;
+  });
+  ASSERT_NE(second_id, 0U);
+  EXPECT_TRUE(host.hasPendingOutput());
+  const auto client_abort = packet(1, 8, second_id, 1, second.size(), 0);
+  host.handlePacket(view(client_abort), record_reply);
+  EXPECT_FALSE(host.hasPendingOutput());
+  EXPECT_EQ(replies.size(), 3U);
+
+  host.stop();
+  fake_managers.erase(host_manager);
 }

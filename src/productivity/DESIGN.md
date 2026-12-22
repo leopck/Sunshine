@@ -6,6 +6,7 @@ STA worker.
 
 ```cpp
 productivity::clipboard::Manager clipboard;
+productivity::clipboard::StartOptions options;
 
 bool started = clipboard.start(
     [](std::uint32_t formatId, std::uint64_t totalBytes, int fd) {
@@ -23,7 +24,8 @@ bool started = clipboard.start(
     [](std::uint32_t formatId, std::vector<std::uint8_t> &&bytes) {
       // Optional. Snapshots up to 4 MiB arrive here instead, without %TEMP%.
       return transportSendBuffer(formatId, std::move(bytes));
-    });
+    },
+    options);
 
 // The transport callback transfers the fd here, without closing it.
 bool queued = clipboard.applyRemote(formatId, totalBytes, fd);
@@ -49,6 +51,28 @@ to either function.
 Use `start()` only after the transport is ready. Stop it before tearing down
 the transport callback's captured state. `stop()` is idempotent. A completed
 SendCallback returns before an ordinary joining `stop()` returns.
+
+## RC6 invariants
+
+The fifth `start()` argument controls compatibility and clipboard access. All
+three fields default to `true`, so existing one through four-argument callers
+keep the RC5 behavior.
+
+- `allowExtendedFormats = false` excludes kind 8 (`image/svg+xml`) and kind 9
+  (`XML Spreadsheet`) during capture. Other valid representations still move,
+  and the snapshot stays compatible with RC3/RC4 peers.
+- `allowLocalCapture = false` disables outbound capture scheduling and local
+  clipboard cloning. It does not block remote applies.
+- `allowRemoteApply = false` makes `applyRemote` and `applyRemoteBuffer`
+  return `false` without changing the Windows clipboard. `applyRemote` still
+  owns and closes the supplied descriptor.
+- The receiver skips each well-formed unknown representation kind above 9 and
+  continues with the next entry. It does not copy that payload to Windows.
+- The receiver still rejects kind zero, nonzero reserved fields, zero or
+  oversized lengths, truncation, trailing bytes, and duplicate known kinds.
+  It also rejects a snapshot when no known valid representation remains after
+  skipping unknown kinds. Unknown entries use the same snapshot size limits
+  and exact-length checks as known entries.
 
 The public format IDs and size limits are namespace constants:
 
@@ -166,7 +190,8 @@ Kinds are:
 | 8 | Registered `image/svg+xml` | Exact SVG bytes (RC5) |
 | 9 | Registered `XML Spreadsheet` | Exact SpreadsheetML bytes (RC5) |
 
-A snapshot has one through nine unique kinds. Both JPEG names can coexist.
+A snapshot has one through nine entries. Known kinds must be unique, and at
+least one known kind must remain. Both JPEG names can coexist.
 
 Kinds 8 and 9 came in RC5, borrowed from RustDesk's clipboard format list.
 SVG keeps vector art from browsers and design tools. `XML Spreadsheet` keeps
@@ -178,10 +203,15 @@ RTF views. Compatibility:
 - A snapshot that carries kind 8 or 9 needs RC5 on both ends. An RC3/RC4
   receiver rejects the unknown kind and drops the whole snapshot, so text
   copied from Excel (which also offers `XML Spreadsheet`) does not reach it.
+  Set `allowExtendedFormats = false` when sending to those peers.
+- An RC6 receiver skips a well-formed unknown kind, such as 42, and applies
+  the other known representations. An RC6 sender can therefore add future
+  kinds without hiding text from another RC6 receiver.
 
-Capture clones every supported representation that is present. It does not
-drop images or rich text when text is also present. If one secondary
-representation fails to clone or exceeds 64 MiB, it is skipped while valid
+With `allowExtendedFormats` enabled, capture clones every supported
+representation that is present. Disabling it skips only kinds 8 and 9.
+Capture does not drop images or rich text when text is also present. If one
+secondary representation fails to clone or exceeds 64 MiB, it is skipped while valid
 representations still transfer. If combined snapshot size exceeds 64 MiB and a
 compressed image (PNG/JPEG/JFIF) is present, uncompressed `CF_DIB` is dropped
 first so the snapshot can still fit. SVG is not a compressed raster image and

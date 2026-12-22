@@ -32,6 +32,13 @@
 // Keep this separate so clang-format preserves the include order.
 #include "compat/moonlight.h"
 
+#ifndef LI_FF_CLIPBOARD_EXT_FORMATS_V1
+  #define LI_FF_CLIPBOARD_EXT_FORMATS_V1 0x00400000
+#endif
+#ifndef ML_FF_CLIPBOARD_EXT_FORMATS_V1
+  #define ML_FF_CLIPBOARD_EXT_FORMATS_V1 0x00000040
+#endif
+
 // local includes
 #include "config.h"
 #include "display_device.h"
@@ -771,6 +778,7 @@ namespace stream {
 
     std::uint32_t launch_session_id;  ///< RTSP launch-session ID associated with this stream.
     std::string client_cert;  ///< PEM certificate for the paired client owning the stream.
+    std::string client_name;  ///< Friendly client name from initial pairing.
     std::string input_session_id;  ///< Stable client identity used to retain input devices across resume.
 
     safe::mail_raw_t::event_t<bool> shutdown_event;  ///< Event raised when the stream should shut down.
@@ -2756,18 +2764,28 @@ namespace stream {
       session.control.expected_peer_address = addr_string;
 
 #ifdef _WIN32
-      if (config::input.clipboard_sync &&
+      const auto clipboard_acl = resolve_clipboard_acl(
+        config::input.clipboard_sync,
+        config::input.clipboard_client_acl,
+        session.client_name
+      );
+      if (clipboard_acl != ClipboardAcl::Off &&
           (session.config.mlFeatureFlags & ML_FF_CLIPBOARD_V1) &&
           session.config.controlProtocolType == 13 &&
           (session.config.encryptionFlagsEnabled & SS_ENC_CONTROL_V2)) {
-        session.clipboard = std::make_unique<ProductivityClipboard>();
+        const bool allow_extended = (session.config.mlFeatureFlags & ML_FF_CLIPBOARD_EXT_FORMATS_V1) != 0;
+        auto clipboard = std::make_unique<ProductivityClipboard>();
         // The clipboard worker calls this after it queues a transfer. The
         // session holds broadcast_ref until after join() destroys the
         // clipboard (and its worker), so the control server outlives the
         // callback.
-        session.clipboard->start([server = &session.broadcast_ref->control_server]() {
-          server->wake();
-        });
+        if (clipboard->start([server = &session.broadcast_ref->control_server]() {
+              server->wake();
+            },
+                             clipboard_acl,
+                             allow_extended)) {
+          session.clipboard = std::move(clipboard);
+        }
       }
 #endif
       BOOST_LOG(debug) << "Expecting incoming session connections from "sv << addr_string;
@@ -2814,6 +2832,7 @@ namespace stream {
       session->shutdown_event = mail->event<bool>(mail::shutdown);
       session->launch_session_id = launch_session.id;
       session->client_cert = launch_session.client_cert;
+      session->client_name = launch_session.client_name;
       session->input_session_id = launch_session.client_cert.empty() ? launch_session.unique_id : launch_session.client_cert;
 
       session->config = config;

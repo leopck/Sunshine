@@ -6,6 +6,13 @@
 
 #include "compat/moonlight.h"
 
+#ifndef LI_FF_CLIPBOARD_EXT_FORMATS_V1
+  #define LI_FF_CLIPBOARD_EXT_FORMATS_V1 0x00400000
+#endif
+#ifndef ML_FF_CLIPBOARD_EXT_FORMATS_V1
+  #define ML_FF_CLIPBOARD_EXT_FORMATS_V1 0x00000040
+#endif
+
 extern "C" {
 #include <moonlight-common-c/src/Rtsp.h>
 }
@@ -29,6 +36,7 @@ extern "C" {
 #include "logging.h"
 #include "network.h"
 #include "nvhttp.h"
+#include "productivity_session.h"
 #include "rtsp.h"
 #include "stream.h"
 #include "sync.h"
@@ -900,8 +908,13 @@ namespace rtsp_stream {
     // Advertise the Sunshine platform capabilities and optional productivity protocol.
     uint32_t feature_flags = (uint32_t) (platf::get_capabilities() | platf::platform_caps::controller_model);
 #ifdef _WIN32
-    if (config::input.clipboard_sync) {
-      feature_flags |= LI_FF_CLIPBOARD_V1;
+    const auto clipboard_acl = stream::resolve_clipboard_acl(
+      config::input.clipboard_sync,
+      config::input.clipboard_client_acl,
+      session.client_name
+    );
+    if (clipboard_acl != stream::ClipboardAcl::Off) {
+      feature_flags |= LI_FF_CLIPBOARD_V1 | LI_FF_CLIPBOARD_EXT_FORMATS_V1;
     }
     if (video::last_encoder_probe_supports_combined_display) {
       feature_flags |= LI_FF_COMBINED_DISPLAY_V1;

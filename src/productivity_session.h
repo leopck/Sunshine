@@ -12,6 +12,27 @@
 
 namespace stream {
   /**
+   * @brief Per-client clipboard synchronization policy.
+   */
+  enum class ClipboardAcl {
+    Off,               ///< Clipboard synchronization disabled for this client.
+    HostToClientOnly,  ///< Host clipboard changes propagate to the client; client writes are rejected.
+    Bidirectional,     ///< Both host-to-client and client-to-host clipboard transfers are permitted.
+  };
+
+  /**
+   * @brief Resolve the effective clipboard ACL for a client from global settings and ACL rules.
+   *
+   * Parses comma- or semicolon-separated `Name=mode` rules (trimmed, case-insensitive).
+   * Supported modes: `off|none|0`, `readonly|ro|host-to-client`, `full|rw|bidirectional`.
+   * Exact `client_name` matches take precedence over a `*` wildcard rule; unmatched clients
+   * fall back to `ClipboardAcl::Bidirectional` when `global_enabled` is true.
+   */
+  ClipboardAcl resolve_clipboard_acl(bool global_enabled,
+                                     std::string_view acl_spec,
+                                     std::string_view client_name);
+
+  /**
    * @brief Clipboard transfer state and native clipboard ownership for a stream session.
    */
   class ProductivityClipboard {
@@ -65,8 +86,13 @@ namespace stream {
      *             outbound transfer is queued, so the control loop can send it
      *             without waiting for its idle timeout. It must stay callable
      *             until this object is destroyed.
+     * @param acl Per-client clipboard policy; `ClipboardAcl::Off` leaves the manager stopped.
+     * @param allow_extended_formats Whether extended clipboard snapshot formats may be sent.
+     * @return True when the clipboard worker started, otherwise false.
      */
-    void start(wake_fn_t wake = {});
+    bool start(wake_fn_t wake = {},
+               ClipboardAcl acl = ClipboardAcl::Bidirectional,
+               bool allow_extended_formats = true);
 
     /**
      * @brief Stop producing new outbound frames without joining the native worker.

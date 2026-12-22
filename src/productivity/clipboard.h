@@ -59,6 +59,12 @@ struct Telemetry {
   std::uint64_t bytesReceived = 0;
 };
 
+struct StartOptions {
+  bool allowExtendedFormats = true; // false filters out kinds 8-9 (SVG, XML Spreadsheet) for RC3/RC4 compat
+  bool allowLocalCapture = true;    // false disables outbound capture (ACL)
+  bool allowRemoteApply = true;     // false blocks inbound clipboard writes (read-only ACL)
+};
+
 class Manager {
 public:
   Manager();
@@ -75,7 +81,7 @@ public:
   // always use it. With onLocalBuffer, smaller snapshots skip %TEMP%.
   bool start(SendCallback onLocalChange, DesktopSyncCallback onThreadStart = {},
              StartDiagnosticCallback onStartFailure = {},
-             SendBufferCallback onLocalBuffer = {});
+             SendBufferCallback onLocalBuffer = {}, StartOptions options = {});
 
   // Stops capture, discards queued input, and finishes an active callback.
   // This is a joining call unless it is invoked on the clipboard worker itself.

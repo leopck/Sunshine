@@ -780,6 +780,32 @@ consent prompt for directory ACLs, so the Web UI shows setup steps for correctin
     </tr>
 </table>
 
+### clipboard_client_acl
+
+<table>
+    <tr>
+        <td>Description</td>
+        <td colspan="2">
+            Per-client clipboard synchronization access control rules.
+            <br>
+            Comma- or semicolon-separated <code>Name=mode</code> entries using paired client names or <code>*</code> as a wildcard.
+            Supported modes are <code>off</code> (<code>none</code>, <code>0</code>), <code>readonly</code> (<code>ro</code>, <code>host-to-client</code>), and <code>full</code> (<code>rw</code>, <code>bidirectional</code>).
+            Exact client name matches override <code>*</code>; unmatched clients default to <code>full</code> when <code>clipboard_sync</code> is enabled.
+        </td>
+    </tr>
+    <tr>
+        <td>Default</td>
+        <td colspan="2">@code{}
+            @endcode</td>
+    </tr>
+    <tr>
+        <td>Example</td>
+        <td colspan="2">@code{}
+            clipboard_client_acl = *=readonly, WorkLaptop=full, Guest=off
+            @endcode</td>
+    </tr>
+</table>
+
 ### keybindings
 
 <table>

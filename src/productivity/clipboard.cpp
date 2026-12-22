@@ -522,6 +522,15 @@ public:
     offset_ += bytes;
     return true;
   }
+  bool skip(std::size_t bytes) {
+    if (bytes > remaining_ ||
+        !seekFd(fd_, static_cast<std::int64_t>(bytes), SEEK_CUR)) {
+      return false;
+    }
+    remaining_ -= bytes;
+    offset_ += bytes;
+    return true;
+  }
   bool seekEndAndCheckSize() {
     const __int64 end = _lseeki64(fd_, 0, SEEK_END);
     return end >= 0 && static_cast<std::uint64_t>(end) == offset_ + remaining_ &&
@@ -1118,8 +1127,7 @@ bool parseRepresentationHeader(
   kind = load32(header.data());
   const std::uint64_t declared = load64(header.data() + 8);
   if (load32(header.data() + 4) != 0 || kind < kTextKind ||
-      kind > kXmlSpreadsheetKind || declared == 0 || declared > remaining ||
-      declared > SIZE_MAX) {
+      declared == 0 || declared > remaining || declared > SIZE_MAX) {
     return false;
   }
   for (const RepresentationView &view : prior) {
@@ -1160,6 +1168,12 @@ bool parseRepresentations(int fd, std::uint64_t totalBytes,
                                    format.kind, size)) {
       return false;
     }
+    if (format.kind > kXmlSpreadsheetKind) {
+      if (!reader.skip(size)) {
+        return false;
+      }
+      continue;
+    }
     format.bytes.resize(size);
     if (!reader.read(format.bytes.data(), size) ||
         !representationPayloadValid(format.kind, format.bytes.data(), size)) {
@@ -1190,7 +1204,13 @@ bool parseRepresentations(const std::vector<std::uint8_t> &bytes,
       return false;
     }
     const std::uint8_t *data = reader.take(size);
-    if (!data || !representationPayloadValid(kind, data, size)) {
+    if (!data) {
+      return false;
+    }
+    if (kind > kXmlSpreadsheetKind) {
+      continue;
+    }
+    if (!representationPayloadValid(kind, data, size)) {
       return false;
     }
     views.push_back(RepresentationView{kind, data, size});
@@ -1301,6 +1321,7 @@ struct FormatMap {
 enum class CloneResult { Success, OpenFailed, Stale, NoContent, Invalid };
 
 CloneResult cloneClipboard(HWND owner, DWORD expectedSequence,
+                           bool allowExtendedFormats,
                            const std::array<FormatMap, kMaxRepresentations> &maps,
                            std::vector<Representation> &formats,
                            std::vector<std::wstring> &sources,
@@ -1327,7 +1348,9 @@ CloneResult cloneClipboard(HWND owner, DWORD expectedSequence,
     return CloneResult::Success;
   }
   for (const FormatMap &map : maps) {
-    if (!IsClipboardFormatAvailable(map.clipboardFormat)) {
+    if ((!allowExtendedFormats &&
+         (map.kind == kSvgKind || map.kind == kXmlSpreadsheetKind)) ||
+        !IsClipboardFormatAvailable(map.clipboardFormat)) {
       continue;
     }
     Representation format;
@@ -1764,7 +1787,7 @@ struct Manager::Impl {
 
   bool start(SendCallback callback, DesktopSyncCallback sync,
              StartDiagnosticCallback diagnostic,
-             SendBufferCallback bufferCallback) {
+             SendBufferCallback bufferCallback, StartOptions startOptions) {
     std::lock_guard<std::mutex> lifecycleLock(lifecycleMutex);
     {
       std::lock_guard<std::mutex> lock(stateMutex);
@@ -1782,6 +1805,7 @@ struct Manager::Impl {
     sendBuffer = std::move(bufferCallback);
     desktopSync = std::move(sync);
     diagnostics = std::move(diagnostic);
+    options = startOptions;
     localPending = false;
     openRetryUsed = false;
     suppressedSequence = 0;
@@ -1864,7 +1888,8 @@ struct Manager::Impl {
   bool applyRemote(std::uint32_t formatId, std::uint64_t totalBytes,
                    int fd) noexcept {
     UniqueFd owned(fd);
-    if (fd < 0 || totalBytes < kCommonHeaderBytes) {
+    if (!options.allowRemoteApply || fd < 0 ||
+        totalBytes < kCommonHeaderBytes) {
       return false;
     }
     if (formatId != kSnapshotFormatId && formatId != kFileArchiveFormatId) {
@@ -1912,7 +1937,8 @@ struct Manager::Impl {
 
   bool applyRemoteBuffer(std::uint32_t formatId,
                          std::vector<std::uint8_t> bytes) noexcept {
-    if (formatId != kSnapshotFormatId || bytes.size() < kCommonHeaderBytes ||
+    if (!options.allowRemoteApply || formatId != kSnapshotFormatId ||
+        bytes.size() < kCommonHeaderBytes ||
         bytes.size() > kInMemoryStagingMaxBytes ||
         bytes.size() > kMaxSnapshotBytes) {
       return false;
@@ -2060,13 +2086,19 @@ struct Manager::Impl {
       return;
     }
     suppressedSequence = 0;
+    if (!options.allowLocalCapture) {
+      localPending = false;
+      openRetryUsed = false;
+      KillTimer(window, kCaptureTimer);
+      return;
+    }
     localPending = true;
     openRetryUsed = false;
     SetTimer(window, kCaptureTimer, kCaptureDelayMs, nullptr);
   }
 
   void scheduleLatest(HWND window, UINT delay = 0) {
-    if (!stopping) {
+    if (!stopping && options.allowLocalCapture) {
       localPending = true;
       SetTimer(window, kCaptureTimer, delay, nullptr);
     }
@@ -2074,7 +2106,7 @@ struct Manager::Impl {
 
   void captureLocal(HWND window) {
     KillTimer(window, kCaptureTimer);
-    if (stopping) {
+    if (stopping || !options.allowLocalCapture) {
       return;
     }
     const auto started = std::chrono::steady_clock::now();
@@ -2084,8 +2116,8 @@ struct Manager::Impl {
     std::vector<std::wstring> sources;
     std::uint32_t outgoingFormat = 0;
     const CloneResult cloned =
-        cloneClipboard(window, sequence, formatMaps, formats, sources,
-                       outgoingFormat);
+        cloneClipboard(window, sequence, options.allowExtendedFormats, formatMaps,
+                       formats, sources, outgoingFormat);
     if (cloned == CloneResult::OpenFailed) {
       if (!openRetryUsed) {
         openRetryUsed = true;
@@ -2411,6 +2443,7 @@ struct Manager::Impl {
   SendCallback send;
   SendBufferCallback sendBuffer;
   StartDiagnosticCallback diagnostics;
+  StartOptions options;
   std::thread worker;
   std::mutex lifecycleMutex;
   mutable std::mutex stateMutex;
@@ -2449,9 +2482,10 @@ Manager::~Manager() {
 bool Manager::start(SendCallback onLocalChange,
                     DesktopSyncCallback onThreadStart,
                     StartDiagnosticCallback onStartFailure,
-                    SendBufferCallback onLocalBuffer) {
+                    SendBufferCallback onLocalBuffer, StartOptions options) {
   return impl_->start(std::move(onLocalChange), std::move(onThreadStart),
-                      std::move(onStartFailure), std::move(onLocalBuffer));
+                      std::move(onStartFailure), std::move(onLocalBuffer),
+                      options);
 }
 void Manager::stop() noexcept { impl_->stop(); }
 bool Manager::running() const noexcept {

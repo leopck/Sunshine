@@ -869,6 +869,7 @@ namespace config {
     true,  // high resolution scrolling
     true,  // native pen/touch support
     true,  // clipboard_sync
+    {},  // clipboard_client_acl
   };
 
   /**
@@ -1989,6 +1990,7 @@ namespace config {
     bool_f(vars, "high_resolution_scrolling", input.high_resolution_scrolling);
     bool_f(vars, "native_pen_touch", input.native_pen_touch);
     bool_f(vars, "clipboard_sync", input.clipboard_sync);
+    string_f(vars, "clipboard_client_acl", input.clipboard_client_acl);
 
     bool_f(vars, "notify_pre_releases", sunshine.notify_pre_releases);
     bool_f(vars, "system_tray", sunshine.system_tray);

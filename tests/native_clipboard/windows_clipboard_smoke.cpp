@@ -275,7 +275,8 @@ void syncDesktop() {
   }
 }
 
-bool attach(Manager &manager, Outbox &outbox) {
+bool attach(Manager &manager, Outbox &outbox,
+            productivity::clipboard::StartOptions options = {}) {
   logClipboardSequence("Before desktop synchronization");
   if (!logClipboardOpen("Before desktop synchronization")) {
     return false;
@@ -285,10 +286,11 @@ bool attach(Manager &manager, Outbox &outbox) {
   }, syncDesktop, [](const char *stage, std::uint32_t nativeError) {
     std::cerr << "Clipboard startup failed at " << stage
               << " (native error " << nativeError << ")\n";
-  });
+  }, {}, options);
 }
 
-bool attachWithBuffer(Manager &manager, Outbox &outbox, BufferOutbox &buffers) {
+bool attachWithBuffer(Manager &manager, Outbox &outbox, BufferOutbox &buffers,
+                      productivity::clipboard::StartOptions options = {}) {
   logClipboardSequence("Before desktop synchronization");
   if (!logClipboardOpen("Before desktop synchronization")) {
     return false;
@@ -304,7 +306,8 @@ bool attachWithBuffer(Manager &manager, Outbox &outbox, BufferOutbox &buffers) {
     },
     [&buffers](std::uint32_t format, Bytes &&bytes) {
       return buffers.capture(format, std::move(bytes));
-    }
+    },
+    options
   );
 }
 
@@ -1099,6 +1102,95 @@ TEST_F(NativeClipboardTest, SvgAndXmlSpreadsheetRoundTripInMemoryWithoutEcho) {
   EXPECT_EQ(received.diskApplies, 0u);
   EXPECT_EQ(received.bytesReceived, expectedWire.size());
   EXPECT_EQ(received.captureCount, 0u);
+}
+
+TEST_F(NativeClipboardTest, LegacyModeDropsExtendedFormatsAndKeepsText) {
+  const UINT svg = RegisterClipboardFormatW(L"image/svg+xml");
+  const UINT spreadsheet = RegisterClipboardFormatW(L"XML Spreadsheet");
+  ASSERT_NE(svg, 0u);
+  ASSERT_NE(spreadsheet, 0u);
+  const auto text = wideBytes(L"Legacy peer text \u03bb");
+  const Bytes svgBytes {'<', 's', 'v', 'g', '/', '>'};
+  const Bytes spreadsheetBytes {'<', 'W', 'o', 'r', 'k', 'b', 'o', 'o', 'k', '/', '>'};
+
+  productivity::clipboard::StartOptions options;
+  options.allowExtendedFormats = false;
+  Manager source;
+  Outbox outbound;
+  BufferOutbox outboundBuffers;
+  ASSERT_TRUE(attachWithBuffer(source, outbound, outboundBuffers, options));
+  {
+    ClipboardGuard clipboard;
+    ASSERT_TRUE(clipboard.open);
+    ASSERT_TRUE(EmptyClipboard());
+    ASSERT_TRUE(setBytes(CF_UNICODETEXT, text));
+    ASSERT_TRUE(setBytes(svg, svgBytes));
+    ASSERT_TRUE(setBytes(spreadsheet, spreadsheetBytes));
+  }
+  const auto packet = outboundBuffers.take();
+  ASSERT_TRUE(packet.has_value());
+  EXPECT_EQ(packet->bytes, snapshotWire({{1, text}}));
+  const auto entries = decodeSnapshot(packet->bytes);
+  ASSERT_EQ(entries.size(), 1u);
+  EXPECT_EQ(entries.at(1), text);
+  EXPECT_EQ(entries.count(8), 0u);
+  EXPECT_EQ(entries.count(9), 0u);
+  source.stop();
+  EXPECT_FALSE(outbound.available());
+}
+
+TEST_F(NativeClipboardTest, SkipsUnknownRepresentationAndAppliesFollowingText) {
+  ASSERT_TRUE(clearClipboard());
+  Manager receiver;
+  Outbox echo;
+  BufferOutbox echoBuffers;
+  ASSERT_TRUE(attachWithBuffer(receiver, echo, echoBuffers));
+  const Bytes unknown {'u', 'n', 'k', 'n', 'o', 'w', 'n', '-', '4', '2'};
+  const auto text = wideBytes(L"Text after unknown kind 42");
+  const auto wire = snapshotWire({{42, unknown}, {1, text}});
+
+  ASSERT_TRUE(receiver.applyRemoteBuffer(productivity::clipboard::kSnapshotFormatId,
+                                         wire));
+  ASSERT_TRUE(waitUntil([&text] {
+    return getBytes(CF_UNICODETEXT) == std::optional<Bytes> {text};
+  }));
+  EXPECT_EQ(getBytes(CF_UNICODETEXT), std::optional<Bytes> {text});
+  EXPECT_EQ(receiver.telemetry().applyCount, 1u);
+  std::this_thread::sleep_for(std::chrono::milliseconds(150));
+  receiver.stop();
+  EXPECT_FALSE(echo.available());
+  EXPECT_FALSE(echoBuffers.available());
+}
+
+TEST_F(NativeClipboardTest, ReadOnlyModeRejectsRemoteSnapshotsWithoutClipboardChanges) {
+  const auto localText = wideBytes(L"Local read-only baseline");
+  const auto remoteText = wideBytes(L"Remote write must not land");
+  {
+    ClipboardGuard clipboard;
+    ASSERT_TRUE(clipboard.open);
+    ASSERT_TRUE(EmptyClipboard());
+    ASSERT_TRUE(setBytes(CF_UNICODETEXT, localText));
+  }
+
+  productivity::clipboard::StartOptions options;
+  options.allowRemoteApply = false;
+  Manager receiver;
+  Outbox outbound;
+  ASSERT_TRUE(attach(receiver, outbound, options));
+  const auto wire = snapshotWire({{1, remoteText}});
+  EXPECT_FALSE(receiver.applyRemoteBuffer(productivity::clipboard::kSnapshotFormatId,
+                                          wire));
+  auto received = descriptorFor(
+      std::filesystem::temp_directory_path() / L"sunshine-native-read-only.bin", wire);
+  const int rawFd = received.release();
+  EXPECT_FALSE(receiver.applyRemote(productivity::clipboard::kSnapshotFormatId,
+                                    wire.size(), rawFd));
+  EXPECT_EQ(_lseeki64(rawFd, 0, SEEK_CUR), -1);
+  std::this_thread::sleep_for(std::chrono::milliseconds(150));
+  EXPECT_EQ(getBytes(CF_UNICODETEXT), std::optional<Bytes> {localText});
+  receiver.stop();
+  EXPECT_EQ(receiver.telemetry().applyCount, 0u);
+  EXPECT_FALSE(outbound.available());
 }
 } // namespace
 
