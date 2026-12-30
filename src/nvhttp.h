@@ -493,6 +493,32 @@ namespace nvhttp {
     );
 
     /**
+     * @brief Dispatch an HTTPS launch request through the production handler.
+     *
+     * @param host_audio Host audio state shared with resume requests.
+     * @param response HTTPS response object to populate.
+     * @param request HTTPS request data from the test client.
+     */
+    void launch_https(
+      bool &host_audio,
+      std::shared_ptr<typename SimpleWeb::ServerBase<SunshineHTTPS>::Response> response,
+      std::shared_ptr<typename SimpleWeb::ServerBase<SunshineHTTPS>::Request> request
+    );
+
+    /**
+     * @brief Dispatch an HTTPS resume request through the production handler.
+     *
+     * @param host_audio Host audio state shared with launch requests.
+     * @param response HTTPS response object to populate.
+     * @param request HTTPS request data from the test client.
+     */
+    void resume_https(
+      bool &host_audio,
+      std::shared_ptr<typename SimpleWeb::ServerBase<SunshineHTTPS>::Response> response,
+      std::shared_ptr<typename SimpleWeb::ServerBase<SunshineHTTPS>::Request> request
+    );
+
+    /**
      * @brief Clear in-memory paired-client records without changing persisted state.
      */
     void reset_client_state();

@@ -12,6 +12,7 @@
 #include <format>
 #include <fstream>
 #include <future>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -19,6 +20,7 @@
 #include <vector>
 
 // lib includes
+#include <boost/property_tree/xml_parser.hpp>
 #include <Simple-Web-Server/client_https.hpp>
 
 #ifdef _WIN32
@@ -30,6 +32,7 @@
 #include <src/crypto.h>
 #include <src/nvhttp.h>
 #include <src/process.h>
+#include <src/rtsp.h>
 #include <src/utility.h>
 #include <src/uuid.h>
 
@@ -397,4 +400,103 @@ namespace {
     expect_asset("500 Internal Server Error");
   }
 #endif
+
+  /**
+   * @brief Overlapping /launch returns 503 without starting the app or changing host audio.
+   */
+  TEST_F(NvhttpHttpsTest, RefusesOverlappingLaunchWith503WithoutStartingApp) {
+    auto saved_proc = std::move(proc::proc);
+    std::vector<proc::ctx_t> apps;
+    proc::ctx_t app;
+    app.id = "1";
+    apps.push_back(std::move(app));
+    proc::proc = proc::proc_t(boost::this_process::environment(), std::move(apps));
+
+    auto pending = std::make_shared<rtsp_stream::launch_session_t>();
+    pending->id = 999901;
+    pending->unique_id = "pending-launch-test";
+    auto restore = util::fail_guard([&saved_proc, id = pending->id]() {
+      rtsp_stream::launch_session_clear(id);
+      proc::proc.terminate();
+      proc::proc = std::move(saved_proc);
+    });
+    ASSERT_TRUE(rtsp_stream::launch_session_raise(pending));
+
+    bool host_audio = true;
+    server->resource["^/launch$"]["GET"] = [&host_audio](auto response, auto request) {
+      nvhttp::test_support::launch_https(host_audio, std::move(response), std::move(request));
+    };
+
+    std::jthread server_thread {[this]() {
+      server->io_service->run();
+    }};
+    SimpleWeb::Client<SimpleWeb::HTTPS> client {std::format("127.0.0.1:{}", port), false};
+    client.config.timeout = 5;
+    client.config.timeout_connect = 5;
+    auto stop_io = util::fail_guard([this, &client]() {
+      client.stop();
+      server->io_service->stop();
+    });
+
+    const std::string query = "/launch?appid=1&rikeyid=1&rikey=00112233445566778899AABBCCDDEEFF&localAudioPlayMode=0&corever=1";
+    std::istringstream body {client.request("GET", query)->content.string()};
+    boost::property_tree::ptree reply;
+    boost::property_tree::read_xml(body, reply);
+    EXPECT_EQ(reply.get<int>("root.<xmlattr>.status_code"), 503);
+    EXPECT_EQ(reply.get<std::string>("root.<xmlattr>.status_message"), "Another stream is starting");
+    EXPECT_EQ(reply.get<int>("root.gamesession"), 0);
+    EXPECT_EQ(proc::proc.running(), 0);
+    EXPECT_TRUE(host_audio);
+    EXPECT_TRUE(rtsp_stream::has_pending_launch());
+  }
+
+  /**
+   * @brief Overlapping /resume returns 503 without altering host audio or clearing the pending launch.
+   */
+  TEST_F(NvhttpHttpsTest, RefusesOverlappingResumeWith503) {
+    auto saved_proc = std::move(proc::proc);
+    std::vector<proc::ctx_t> apps;
+    proc::ctx_t app;
+    app.id = "1";
+    apps.push_back(std::move(app));
+    proc::proc = proc::proc_t(boost::this_process::environment(), std::move(apps));
+
+    auto pending = std::make_shared<rtsp_stream::launch_session_t>();
+    pending->id = 999902;
+    pending->unique_id = "pending-resume-test";
+    auto restore = util::fail_guard([&saved_proc, id = pending->id]() {
+      rtsp_stream::launch_session_clear(id);
+      proc::proc.terminate();
+      proc::proc = std::move(saved_proc);
+    });
+    ASSERT_EQ(proc::proc.execute(1, pending), 0);
+    ASSERT_TRUE(rtsp_stream::launch_session_raise(pending));
+
+    bool host_audio = true;
+    server->resource["^/resume$"]["GET"] = [&host_audio](auto response, auto request) {
+      nvhttp::test_support::resume_https(host_audio, std::move(response), std::move(request));
+    };
+
+    std::jthread server_thread {[this]() {
+      server->io_service->run();
+    }};
+    SimpleWeb::Client<SimpleWeb::HTTPS> client {std::format("127.0.0.1:{}", port), false};
+    client.config.timeout = 5;
+    client.config.timeout_connect = 5;
+    auto stop_io = util::fail_guard([this, &client]() {
+      client.stop();
+      server->io_service->stop();
+    });
+
+    const std::string query = "/resume?rikeyid=1&rikey=00112233445566778899AABBCCDDEEFF&localAudioPlayMode=0&corever=1";
+    std::istringstream body {client.request("GET", query)->content.string()};
+    boost::property_tree::ptree reply;
+    boost::property_tree::read_xml(body, reply);
+    EXPECT_EQ(reply.get<int>("root.<xmlattr>.status_code"), 503);
+    EXPECT_EQ(reply.get<std::string>("root.<xmlattr>.status_message"), "Another stream is starting");
+    EXPECT_EQ(reply.get<int>("root.resume"), 0);
+    EXPECT_EQ(proc::proc.running(), 1);
+    EXPECT_TRUE(host_audio);
+    EXPECT_TRUE(rtsp_stream::has_pending_launch());
+  }
 }  // namespace

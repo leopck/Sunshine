@@ -16,7 +16,9 @@ extern "C" {
 #include <cctype>
 #include <chrono>
 #include <format>
+#include <mutex>
 #include <set>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 
@@ -527,7 +529,11 @@ namespace rtsp_stream {
       retry_delay = initial_retry_delay;
       auto socket = std::move(next_socket);
 
-      auto launch_session {launch_event.view(0s)};
+      std::shared_ptr<launch_session_t> launch_session;
+      {
+        std::lock_guard lock {_launch_mutex};
+        launch_session = launch_event.view(0s);
+      }
       if (launch_session) {
         // Associate the current RTSP session with this socket and start reading
         socket->session = launch_session;
@@ -567,30 +573,55 @@ namespace rtsp_stream {
     }
 
     /**
+     * @brief Check whether a launch session is waiting for its RTSP connection.
+     *
+     * @return True when a pending launch session occupies the slot.
+     */
+    bool has_pending_launch() {
+      std::lock_guard lock {_launch_mutex};
+      return static_cast<bool>(launch_event.view(0s));
+    }
+
+    /**
      * @brief Launch a new streaming session.
      * @note If the client does not begin streaming within the ping_timeout,
      *       the session will be discarded.
      * @param launch_session Streaming session information.
+     * @return True when queued; false when `launch_session` is null or another launch session is already pending.
      */
-    void session_raise(std::shared_ptr<launch_session_t> launch_session) {
-      // If a launch event is still pending, don't overwrite it.
-      if (launch_event.view(0s)) {
-        return;
+    bool session_raise(std::shared_ptr<launch_session_t> launch_session) {
+      if (!launch_session) {
+        return false;
       }
+
+      std::lock_guard lock {_launch_mutex};
+      // Refuse rather than overwrite or silently drop an overlapping launch.
+      if (launch_event.view(0s)) {
+        return false;
+      }
+
+      const auto launch_session_id = launch_session->id;
 
       // Raise the new launch session to prepare for the RTSP handshake
       launch_event.raise(std::move(launch_session));
 
       // Arm the timer to expire this launch session if the client times out
       raised_timer.expires_after(config::stream.ping_timeout);
-      raised_timer.async_wait([this](const boost::system::error_code &ec) {
+      raised_timer.async_wait([this, launch_session_id](const boost::system::error_code &ec) {
         if (!ec) {
-          auto discarded = launch_event.pop(0s);
-          if (discarded) {
-            BOOST_LOG(debug) << "Event timeout: "sv << discarded->unique_id;
+          std::lock_guard timeout_lock {_launch_mutex};
+          // Match the session ID so a queued expiry completion cannot evict a newer launch.
+          auto pending = launch_event.view(0s);
+          if (pending && pending->id == launch_session_id) {
+            auto discarded = launch_event.try_pop();
+            if (discarded) {
+              BOOST_LOG(debug) << "Event timeout: "sv << discarded->unique_id;
+            }
           }
         }
       });
+
+      return true;
     }
 
     /**
@@ -598,6 +629,7 @@ namespace rtsp_stream {
      * @param launch_session_id The ID of the session to clear.
      */
     void session_clear(uint32_t launch_session_id) {
+      std::lock_guard lock {_launch_mutex};
       // We currently only support a single pending RTSP session,
       // so the ID should always match the one for that session.
       auto launch_session = launch_event.view(0s);
@@ -606,7 +638,7 @@ namespace rtsp_stream {
           BOOST_LOG(error) << "Attempted to clear unexpected session: "sv << launch_session_id << " vs "sv << launch_session->id;
         } else {
           raised_timer.cancel();
-          launch_event.pop();
+          launch_event.try_pop();
         }
       }
     }
@@ -708,6 +740,10 @@ namespace rtsp_stream {
      */
     void close() {
       retry_timer.cancel();
+      {
+        std::lock_guard lock {_launch_mutex};
+        raised_timer.cancel();
+      }
       acceptor.close();
       clear();
     }
@@ -716,10 +752,13 @@ namespace rtsp_stream {
 #ifdef SUNSHINE_TESTS
     friend void test_accept_error(const boost::system::error_code &, void (*)(asio::io_context &, tcp::endpoint));
     friend bool test_shutdown_during_retry();
+    friend bool test_launch_session_expiry(std::chrono::milliseconds);
+    friend bool test_stale_expiry_preserves_replacement();
 #endif
     std::unordered_map<std::string_view, cmd_func_t> _map_cmd_cb;
 
     sync_util::sync_t<std::set<std::shared_ptr<stream::session_t>>> _session_slots;
+    std::mutex _launch_mutex;  ///< Serializes pending launch checks, raises, expiry, and clears.
 
     boost::asio::io_context io_context;
     tcp::acceptor acceptor {io_context};
@@ -766,13 +805,111 @@ namespace rtsp_stream {
     listener.io_context.restart();
     return !listener.acceptor.is_open() && listener.io_context.run_one_for(1s) == 1 && !listener.next_socket;
   }
+
+  /**
+   * @brief Drive launch-session expiry on a private server without touching the global singleton.
+   *
+   * @param timeout Launch timeout to configure while running the probe.
+   * @return True if an overlapping launch is refused while pending, cleared on timeout, and accepted afterwards.
+   */
+  bool test_launch_session_expiry(std::chrono::milliseconds timeout) {
+    const auto saved_timeout = config::stream.ping_timeout;
+    auto restore = util::fail_guard([saved_timeout]() {
+      config::stream.ping_timeout = saved_timeout;
+    });
+    config::stream.ping_timeout = timeout;
+
+    rtsp_server_t listener;
+    auto first = std::make_shared<launch_session_t>();
+    first->id = 1;
+    first->unique_id = "first";
+
+    auto second = std::make_shared<launch_session_t>();
+    second->id = 2;
+    second->unique_id = "second";
+
+    if (!listener.session_raise(first) || !listener.has_pending_launch()) {
+      return false;
+    }
+    if (listener.session_raise(second)) {
+      return false;
+    }
+
+    if (listener.io_context.run_one_for(2s) != 1 || listener.has_pending_launch()) {
+      return false;
+    }
+
+    const bool second_raised = listener.session_raise(second) && listener.has_pending_launch();
+    listener.session_clear(second->id);
+    return second_raised && !listener.has_pending_launch();
+  }
+
+  /**
+   * @brief Verify that a queued expiry completion for an earlier launch cannot evict a newer launch.
+   *
+   * @return True if the replacement launch remains pending after the stale timeout callback runs.
+   */
+  bool test_stale_expiry_preserves_replacement() {
+    const auto saved_timeout = config::stream.ping_timeout;
+    auto restore = util::fail_guard([saved_timeout]() {
+      config::stream.ping_timeout = saved_timeout;
+    });
+
+    rtsp_server_t listener;
+    auto first = std::make_shared<launch_session_t>();
+    first->id = 1;
+    first->unique_id = "first";
+
+    auto second = std::make_shared<launch_session_t>();
+    second->id = 2;
+    second->unique_id = "second";
+
+    bool replaced = false;
+    asio::steady_timer helper_timer {listener.io_context};
+    helper_timer.expires_after(1ms);
+    helper_timer.async_wait([&](const boost::system::error_code &ec) {
+      if (!ec) {
+        config::stream.ping_timeout = 10s;
+        listener.session_clear(first->id);
+        replaced = listener.session_raise(second);
+      }
+    });
+
+    config::stream.ping_timeout = 5ms;
+    if (!listener.session_raise(first)) {
+      return false;
+    }
+
+    // Let both timers expire before polling so the first expiry handler is already queued with !ec
+    // when helper_timer clears first and raises second.
+    std::this_thread::sleep_for(25ms);
+
+    if (listener.io_context.run_one_for(2s) != 1 || !replaced) {
+      return false;
+    }
+    if (listener.io_context.run_one_for(2s) != 1) {
+      return false;
+    }
+
+    const auto pending = listener.launch_event.view(0s);
+    const bool preserved = pending && pending->id == second->id;
+    listener.session_clear(second->id);
+    return preserved;
+  }
 #endif
 
   /**
    * @brief Queue a launch session until the RTSP client connects.
    */
-  void launch_session_raise(std::shared_ptr<launch_session_t> launch_session) {
-    server.session_raise(std::move(launch_session));
+  bool launch_session_raise(std::shared_ptr<launch_session_t> launch_session) {
+    return server.session_raise(std::move(launch_session));
+  }
+
+  /**
+   * @brief Report whether a launch session is waiting for its RTSP connection.
+   */
+  bool has_pending_launch() {
+    return server.has_pending_launch();
   }
 
   void launch_session_clear(uint32_t launch_session_id) {
