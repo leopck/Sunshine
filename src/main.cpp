@@ -42,6 +42,9 @@
 #include "nvhttp.h"
 #include "platform/permissions.h"
 #include "process.h"
+#ifdef _WIN32
+  #include "productivity/clipboard_agent.h"
+#endif
 #include "system_tray.h"
 #include "updates.h"
 #include "upnp.h"
@@ -180,6 +183,13 @@ void mainThreadLoop(const std::shared_ptr<safe::event_t<bool>> &shutdown_event) 
  * @return Process or platform callback exit code.
  */
 int main(int argc, char *argv[]) {
+#ifdef _WIN32
+  // A helper process of the logged-in user. It must not touch the service's log or settings.
+  if (argc > 1 && argv[1] == std::string_view {productivity::clipboard::kAgentArgument}) {
+    return productivity::clipboard::runAgent(argc, argv);
+  }
+#endif
+
 #ifdef __linux__
   const bool privileged_execution = getauxval(AT_SECURE) != 0 || platf::has_elevated_privileges(true);
   if (privileged_execution && !platf::sanitize_process_environment()) {

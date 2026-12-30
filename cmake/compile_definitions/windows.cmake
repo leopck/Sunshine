@@ -79,6 +79,8 @@ set(PLATFORM_TARGET_FILES
         "${CMAKE_SOURCE_DIR}/src/platform/windows/dxgi_enumeration.h"
         "${CMAKE_SOURCE_DIR}/src/productivity/clipboard.cpp"
         "${CMAKE_SOURCE_DIR}/src/productivity/clipboard.h"
+        "${CMAKE_SOURCE_DIR}/src/productivity/clipboard_agent.cpp"
+        "${CMAKE_SOURCE_DIR}/src/productivity/clipboard_agent.h"
         "${CMAKE_SOURCE_DIR}/src/platform/windows/audio.cpp"
         "${CMAKE_SOURCE_DIR}/src/platform/windows/utf_utils.cpp"
         "${CMAKE_SOURCE_DIR}/src/platform/windows/utf_utils.h"
@@ -112,6 +114,7 @@ list(PREPEND PLATFORM_LIBRARIES
         shlwapi
         synchronization.lib
         userenv
+        wtsapi32
         ws2_32
         wsock32
 )

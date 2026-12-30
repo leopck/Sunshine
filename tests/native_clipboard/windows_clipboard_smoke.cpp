@@ -1,5 +1,6 @@
 #if defined(_WIN32)
 #include "src/productivity/clipboard.h"
+#include "src/productivity/clipboard_agent.h"
 
 #include <gtest/gtest.h>
 
@@ -1163,54 +1164,141 @@ TEST_F(NativeClipboardTest, SkipsUnknownRepresentationAndAppliesFollowingText) {
   EXPECT_FALSE(echoBuffers.available());
 }
 
-// Two sessions that pass each copy on to the other must not send it in circles.
-TEST_F(NativeClipboardTest, ConnectedManagersStopAfterOneRoundButRepeatUserCopies) {
-  Manager first;
-  Manager second;
-  std::atomic<int> sent {0};
-  const auto connect = [&sent](Manager &from, Manager &to) {
-    return from.start(
-      [&](std::uint32_t format, std::uint64_t total, int fd) {
-        ++sent;
-        to.applyRemote(format, total, fd);
-      },
-      syncDesktop,
-      {},
-      [&](std::uint32_t format, Bytes &&bytes) {
-        ++sent;
-        return to.applyRemoteBuffer(format, std::move(bytes));
-      },
-      {}
-    );
-  };
-  ASSERT_TRUE(connect(first, second));
-  ASSERT_TRUE(connect(second, first));
-  const auto copyByUser = [](const Bytes &text) {
+bool startAgent(productivity::clipboard::AgentManager &agent, Outbox &files, BufferOutbox &buffers) {
+  return agent.start(
+           [&files](std::uint32_t format, std::uint64_t total, int fd) {
+             files.capture(format, total, fd);
+           },
+           {},
+           [](const char *stage, std::uint32_t nativeError) {
+             std::cerr << "Agent failed at " << stage << " (native error " << nativeError << ")\n";
+           },
+           [&buffers](std::uint32_t format, Bytes &&bytes) {
+             return buffers.capture(format, std::move(bytes));
+           }
+         ) &&
+         waitUntil([&agent] {
+           return agent.running();
+         });
+}
+
+// The host service uses the clipboard through a process of the logged-in user.
+TEST_F(NativeClipboardTest, AgentProcessCarriesAllFormatsAndLargeContentBothWays) {
+  productivity::clipboard::AgentManager agent {true};
+  Outbox files;
+  BufferOutbox buffers;
+  ASSERT_TRUE(startAgent(agent, files, buffers));
+
+  const auto text = wideBytes(L"Copied in another program \u03bb");
+  const auto html = htmlFixture();
+  const auto htmlFormat = RegisterClipboardFormatW(L"HTML Format");
+  {
     ClipboardGuard clipboard;
-    return clipboard.open && EmptyClipboard() && setBytes(CF_UNICODETEXT, text);
-  };
-  const auto settledCount = [&sent]() {
-    int last = -1;
-    for (int i = 0; i < 20 && last != sent; ++i) {
-      last = sent;
-      std::this_thread::sleep_for(std::chrono::milliseconds(700));
+    ASSERT_TRUE(clipboard.open);
+    ASSERT_TRUE(EmptyClipboard());
+    ASSERT_TRUE(setBytes(CF_UNICODETEXT, text));
+    ASSERT_TRUE(setBytes(htmlFormat, html));
+  }
+  const auto captured = buffers.take();
+  ASSERT_TRUE(captured.has_value());
+  const auto entries = decodeSnapshot(captured->bytes);
+  ASSERT_EQ(entries.size(), 2u);
+  EXPECT_EQ(entries.at(1), text);
+  EXPECT_EQ(entries.at(2), html);
+
+  const auto remote = wideBytes(L"From the other PC");
+  ASSERT_TRUE(agent.applyRemoteBuffer(productivity::clipboard::kSnapshotFormatId, snapshotWire({{1, remote}})));
+  EXPECT_TRUE(waitUntil([&] {
+    return getBytes(CF_UNICODETEXT) == std::optional<Bytes> {remote};
+  }));
+
+  // Above the in-memory limit the content travels as an open file, in both directions.
+  Bytes image(6 * 1024 * 1024 + 7);
+  for (std::size_t i = 0; i < image.size(); ++i) {
+    image[i] = static_cast<std::uint8_t>(i * 31 + (i >> 11));
+  }
+  const auto png = RegisterClipboardFormatW(L"PNG");
+  {
+    ClipboardGuard clipboard;
+    ASSERT_TRUE(clipboard.open);
+    ASSERT_TRUE(EmptyClipboard());
+    ASSERT_TRUE(setBytes(png, image));
+  }
+  const auto large = files.take();
+  ASSERT_TRUE(large.has_value());
+  const auto largeEntries = decodeSnapshot(large->bytes);
+  ASSERT_EQ(largeEntries.size(), 1u);
+  EXPECT_EQ(largeEntries.begin()->second, image);
+  ASSERT_TRUE(clearClipboard());
+  auto file = descriptorFor(std::filesystem::temp_directory_path() / L"sunshine-native-agent.bin", large->bytes);
+  ASSERT_TRUE(agent.applyRemote(large->format, large->total, file.release()));
+  EXPECT_TRUE(waitUntil([&] {
+    return getBytes(png) == std::optional<Bytes> {image};
+  }));
+
+  std::this_thread::sleep_for(std::chrono::milliseconds(500));
+  EXPECT_FALSE(buffers.available());
+  EXPECT_FALSE(files.available());
+  agent.stop();
+  EXPECT_FALSE(agent.running());
+}
+
+// Host and client on two connected PCs: each passes on what the other one placed on
+// the clipboard. Two processes are needed here, because only then does a side treat the
+// other side's content as a new copy.
+TEST_F(NativeClipboardTest, AgentAndManagerDoNotPassOneCopyAroundForever) {
+  productivity::clipboard::AgentManager host {true};
+  Manager client;
+  std::atomic<int> toClient {0};
+  std::atomic<int> toHost {0};
+  ASSERT_TRUE(client.start(
+    [&](std::uint32_t format, std::uint64_t total, int fd) {
+      ++toHost;
+      host.applyRemote(format, total, fd);
+    },
+    syncDesktop,
+    {},
+    [&](std::uint32_t format, Bytes &&bytes) {
+      ++toHost;
+      return host.applyRemoteBuffer(format, std::move(bytes));
     }
-    return static_cast<int>(sent);
-  };
+  ));
+  ASSERT_TRUE(host.start(
+    [&](std::uint32_t format, std::uint64_t total, int fd) {
+      ++toClient;
+      client.applyRemote(format, total, fd);
+    },
+    {},
+    {},
+    [&](std::uint32_t format, Bytes &&bytes) {
+      // The network delay lets the client finish its own capture first.
+      std::this_thread::sleep_for(std::chrono::milliseconds(200));
+      ++toClient;
+      return client.applyRemoteBuffer(format, std::move(bytes));
+    }
+  ));
+  ASSERT_TRUE(waitUntil([&host] {
+    return host.running();
+  }));
 
   const auto text = wideBytes(L"Copied once by the user");
-  ASSERT_TRUE(waitUntil([&] { return copyByUser(text); }));
-  ASSERT_TRUE(waitUntil([&] { return sent > 0; }));
-  const int afterFirst = settledCount();
-  EXPECT_LE(afterFirst, 4);
+  int before = 0;
+  for (int copy = 0; copy < 2; ++copy) {
+    ASSERT_TRUE(waitUntil([&] {
+      ClipboardGuard clipboard;
+      return clipboard.open && EmptyClipboard() && setBytes(CF_UNICODETEXT, text);
+    }));
+    std::this_thread::sleep_for(std::chrono::seconds(4));
+    const int now = toClient + toHost;
+    // The second copy has the same text, but the user made it, so it is sent too.
+    EXPECT_GT(now, before) << "copy " << copy;
+    EXPECT_LE(now, before + 4) << "copy " << copy;
+    before = now;
+  }
+  EXPECT_GT(client.telemetry().applyCount, 0u) << "Nothing was passed on, so this proves nothing";
   EXPECT_EQ(getBytes(CF_UNICODETEXT), std::optional<Bytes> {text});
-
-  // The same text again is a new copy by the user, so it must be sent again.
-  ASSERT_TRUE(waitUntil([&] { return copyByUser(text); }));
-  ASSERT_TRUE(waitUntil([&] { return sent > afterFirst; }));
-  EXPECT_LE(settledCount(), afterFirst + 4);
-  first.stop();
-  second.stop();
+  host.stop();
+  client.stop();
 }
 
 TEST_F(NativeClipboardTest, ReadOnlyModeRejectsRemoteSnapshotsWithoutClipboardChanges) {
@@ -1246,6 +1334,9 @@ TEST_F(NativeClipboardTest, ReadOnlyModeRejectsRemoteSnapshotsWithoutClipboardCh
 } // namespace
 
 int main(int argc, char **argv) {
+  if (argc > 1 && std::string_view {argv[1]} == productivity::clipboard::kAgentArgument) {
+    return productivity::clipboard::runAgent(argc, argv);
+  }
   testing::InitGoogleTest(&argc, argv);
   return RUN_ALL_TESTS();
 }

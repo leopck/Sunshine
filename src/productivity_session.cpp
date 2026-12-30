@@ -33,6 +33,9 @@
   #endif
 
   #include "productivity/clipboard.h"
+  #if defined(_WIN32) && !defined(SUNSHINE_TESTS)
+    #include "productivity/clipboard_agent.h"
+  #endif
 #endif
 
 namespace stream {
@@ -187,7 +190,57 @@ namespace stream {
     }
 
     std::mutex manager_mutex;
-    productivity::clipboard::Manager *active_manager = nullptr;
+    /**
+     * @brief The clipboard of this process, or of a helper process of the logged-in user.
+     */
+    class clipboard_port_t {
+    public:
+      virtual ~clipboard_port_t() = default;
+      virtual bool start(productivity::clipboard::SendCallback send, productivity::clipboard::DesktopSyncCallback sync, productivity::clipboard::StartDiagnosticCallback diagnostic, productivity::clipboard::SendBufferCallback send_buffer, productivity::clipboard::StartOptions options) = 0;
+      virtual void stop() = 0;
+      virtual bool applyRemote(std::uint32_t format, std::uint64_t total, int fd) = 0;
+      virtual bool applyRemoteBuffer(std::uint32_t format, std::vector<std::uint8_t> bytes) = 0;
+      virtual productivity::clipboard::Telemetry telemetry() const = 0;
+    };
+
+    template<class T>
+    class clipboard_port_for_t final: public clipboard_port_t {
+    public:
+      bool start(productivity::clipboard::SendCallback send, productivity::clipboard::DesktopSyncCallback sync, productivity::clipboard::StartDiagnosticCallback diagnostic, productivity::clipboard::SendBufferCallback send_buffer, productivity::clipboard::StartOptions options) override {
+        return worker.start(std::move(send), std::move(sync), std::move(diagnostic), std::move(send_buffer), options);
+      }
+
+      void stop() override {
+        worker.stop();
+      }
+
+      bool applyRemote(std::uint32_t format, std::uint64_t total, int fd) override {
+        return worker.applyRemote(format, total, fd);
+      }
+
+      bool applyRemoteBuffer(std::uint32_t format, std::vector<std::uint8_t> bytes) override {
+        return worker.applyRemoteBuffer(format, std::move(bytes));
+      }
+
+      productivity::clipboard::Telemetry telemetry() const override {
+        return worker.telemetry();
+      }
+
+    private:
+      T worker;
+    };
+
+    std::unique_ptr<clipboard_port_t> make_clipboard_port() {
+  #if defined(_WIN32) && !defined(SUNSHINE_TESTS)
+      // Windows hides HTML, RTF, PNG, and other registered formats from a SYSTEM process.
+      if (productivity::clipboard::runningAsSystem()) {
+        return std::make_unique<clipboard_port_for_t<productivity::clipboard::AgentManager>>();
+      }
+  #endif
+      return std::make_unique<clipboard_port_for_t<productivity::clipboard::Manager>>();
+    }
+
+    clipboard_port_t *active_manager = nullptr;
 #endif
 
     FILE *create_temp_file() {
@@ -394,7 +447,7 @@ namespace stream {
     std::mutex telemetry_mutex;
     Telemetry stats;
 #if defined(_WIN32) || defined(SUNSHINE_TESTS)
-    std::unique_ptr<productivity::clipboard::Manager> manager;
+    std::unique_ptr<clipboard_port_t> manager;
 #endif
 
     static std::vector<std::uint8_t> frame(std::uint16_t flags, std::uint32_t id,
@@ -1063,7 +1116,7 @@ namespace stream {
     options.allowLocalCapture = true;
     options.allowRemoteApply = (acl == ClipboardAcl::Bidirectional);
 
-    impl->manager = std::make_unique<productivity::clipboard::Manager>();
+    impl->manager = make_clipboard_port();
     if (!impl->manager->start([this](std::uint32_t format, std::uint64_t total, int fd) {
           impl->enqueue(format, total, fd);
         }, []() {
