@@ -1230,6 +1230,9 @@ TEST_F(NativeClipboardTest, AgentProcessCarriesAllFormatsAndLargeContentBothWays
   ASSERT_EQ(largeEntries.size(), 1u);
   EXPECT_EQ(largeEntries.begin()->second, image);
   ASSERT_TRUE(clearClipboard());
+  // Clearing is a local change. Remote content that arrives before the agent has
+  // handled it counts as outdated and is dropped.
+  std::this_thread::sleep_for(std::chrono::milliseconds(500));
   auto file = descriptorFor(std::filesystem::temp_directory_path() / L"sunshine-native-agent.bin", large->bytes);
   ASSERT_TRUE(agent.applyRemote(large->format, large->total, file.release()));
   EXPECT_TRUE(waitUntil([&] {
