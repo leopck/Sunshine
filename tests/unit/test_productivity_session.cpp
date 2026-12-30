@@ -106,6 +106,11 @@ namespace {
   }
 }
 
+// Used by the shared connection tests to copy something on the simulated host.
+bool copy_on_test_host(std::vector<std::uint8_t> bytes) {
+  return fake_managers[last_started_manager].send_buffer(1, std::move(bytes));
+}
+
 namespace productivity::clipboard {
   struct Manager::Impl {};
 
@@ -662,9 +667,9 @@ TEST(ProductivityClipboardTests, WakesOnEnqueueAndCountsPassesChunksAndStalls) {
   EXPECT_EQ(wakes, 1);
   ASSERT_TRUE(fake_managers[outgoing_manager].send_buffer(1, std::vector<std::uint8_t>(64, 0xA5)));
   EXPECT_EQ(wakes, 2);
-  // Two transfers already wait, so this one is refused without a wake.
-  EXPECT_FALSE(fake_managers[outgoing_manager].send_buffer(1, std::vector<std::uint8_t>(64, 0x11)));
-  EXPECT_EQ(wakes, 2);
+  // Two transfers already wait, so the newest copy replaces the older waiting one.
+  EXPECT_TRUE(fake_managers[outgoing_manager].send_buffer(1, std::vector<std::uint8_t>(64, 0x11)));
+  EXPECT_EQ(wakes, 3);
 
   // 64 chunks fill the 1 MiB window: ten passes of six, then four more and a stall.
   int passes = 0;
@@ -689,7 +694,12 @@ TEST(ProductivityClipboardTests, WakesOnEnqueueAndCountsPassesChunksAndStalls) {
   const auto abort_packet = packet(1, 8, 2, 1, large.size(), 0);
   sender.handlePacket(view(abort_packet), discard);
   ASSERT_TRUE(sender.hasPendingOutput());
-  sender.pump(discard);
+  std::uint8_t sent_byte = 0;
+  sender.pump([&sent_byte](const std::string_view &payload) {
+    sent_byte = static_cast<std::uint8_t>(payload.back());
+    return 0;
+  });
+  EXPECT_EQ(sent_byte, 0x11);
   stats = sender.telemetry();
   EXPECT_EQ(stats.pump_passes, 13U);
   EXPECT_EQ(stats.chunks_sent, 65U);
@@ -698,7 +708,7 @@ TEST(ProductivityClipboardTests, WakesOnEnqueueAndCountsPassesChunksAndStalls) {
   EXPECT_EQ(stats.in_memory_sent, 1U);
   EXPECT_EQ(stats.disk_sent, 0U);
   EXPECT_FALSE(sender.hasPendingOutput());
-  EXPECT_EQ(wakes, 2);
+  EXPECT_EQ(wakes, 3);
 
   sender.stop();
   fake_managers.erase(outgoing_manager);

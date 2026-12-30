@@ -845,6 +845,18 @@ namespace config {
   };
 
   /**
+   * @brief Productivity services are off until explicitly enabled.
+   */
+  productivity_t productivity {
+    false,  // drive
+    false,  // print
+    false,  // mic
+    8090,  // drive_port
+    9100,  // print_port
+    9200,  // mic_port
+  };
+
+  /**
    * @brief Default input configuration values used before file and CLI overrides.
    */
   input_t input {
@@ -2032,6 +2044,13 @@ namespace config {
     bool_f(vars, "native_pen_touch", input.native_pen_touch);
     bool_f(vars, "clipboard_sync", input.clipboard_sync);
     string_f(vars, "clipboard_client_acl", input.clipboard_client_acl);
+
+    bool_f(vars, "productivity_drive", productivity.drive);
+    bool_f(vars, "productivity_print", productivity.print);
+    bool_f(vars, "productivity_mic", productivity.mic);
+    int_between_f(vars, "productivity_drive_port", productivity.drive_port, {1, 65535});
+    int_between_f(vars, "productivity_print_port", productivity.print_port, {1, 65535});
+    int_between_f(vars, "productivity_mic_port", productivity.mic_port, {1, 65535});
 
     // Both flags can affect which release gets installed. Keep legacy numeric shorthand out of update decisions.
     const auto update_flag = [](std::string &value) {

@@ -148,6 +148,60 @@ Per-monitor mode runs one normal stream session per host monitor on Windows.
   coordinates across the full virtual desktop (`[0, env_width] x [0, env_height]`).
   Sessions without `display` keep single-monitor mapping.
 
+## Authenticated bulk transport
+
+A primary launch or resume returns a 256-bit random credential in
+`productivityBulkToken`. Each credential belongs to only that stream session.
+Secondary monitor sessions do not receive a credential. The client uses it
+only when it negotiated `ML_FF_PRODUCTIVITY_BULK_V1`.
+
+The client upgrades `GET /productivity/bulk` on the existing GameStream HTTPS
+port with `Upgrade: productivity-bulk/1`. The host checks the credential in
+constant time. The TLS peer certificate must equal the certificate in the
+same stream session. Only one connection can be active: a new valid one replaces
+the old one, because a dropped network leaves the old one looking alive. The host
+also closes a connection that sends nothing for 45 seconds; clients ping every
+15 seconds. A token used after the session ends is rejected. Request logging
+never writes this credential.
+
+The HTTP 101 response lists ready relay services in
+`X-Productivity-Services`. Drive and print enter the list only after their
+listeners bind. Microphone relay enters only when enabled. Disabled and
+busy-port services are absent. After HTTP 101, the same TLS connection carries
+the little-endian Mux frames in `src/productivity/mux.h`.
+The shared protocol adapter is
+`src/productivity/bulk_link.h`. One worker owns each connection. HTTP,
+control, audio, and video threads only queue clipboard data. Loss of the bulk
+connection stops no audio or video stream. Queued clipboard sends return to
+ENet, and the client can attach again.
+
+After the upgrade the host moves TLS records itself (`src/productivity_tls.h`)
+instead of using `boost::asio::ssl::stream`. The stream's synchronous writes drop
+encrypted bytes when a nonblocking socket fills in the middle of a record.
+
+Each clipboard transfer uses exactly one transport. A new copy supersedes an
+unfinished bulk copy with RESET. The existing clipboard ACL and format size
+limits apply before a bulk OPEN is accepted. Service streams use flow control
+and bounded queues. The Mux gives high-priority streams and control frames
+priority over normal copies.
+
+### Loopback services
+
+Drive, print, and microphone relay settings are disabled by default. The
+host never exposes these helpers on a LAN interface.
+
+| Service | Host loopback endpoint | Default port |
+|---|---|---:|
+| `drive/1` | Listener while attached | 8090 |
+| `print/1` | Listener while attached | 9100 |
+| `mic/1` | Connection after client OPEN | 9200 |
+
+One accepted drive or print socket opens one host stream. A client `mic/1`
+OPEN makes the host connect to its local helper. Disabled services are
+rejected. A busy listener disables only that service. EOF becomes FIN, and a
+socket error becomes RESET. Socket reads stop when a Mux queue is full.
+Credit is returned only after bytes reach the loopback socket.
+
 ## What has been checked
 
 - The Moonlight common-c clipboard transport passed its Windows-target syntax

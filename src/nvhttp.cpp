@@ -18,6 +18,7 @@
 #include <utility>
 
 // lib includes
+#include <boost/algorithm/string/predicate.hpp>
 #include <boost/asio/ssl/context.hpp>
 #include <boost/asio/ssl/context_base.hpp>
 #include <boost/property_tree/json_parser.hpp>
@@ -36,6 +37,7 @@
 #include "nvhttp.h"
 #include "platform/common.h"
 #include "process.h"
+#include "productivity_bulk.h"
 #include "productivity_displays.h"
 #include "rtsp.h"
 #include "string_hash.h"
@@ -197,6 +199,21 @@ namespace SimpleWeb {
     static crypto::x509_t certificate(const Request &request) {
       const auto connection = request.connection.lock();
       return connection ? nvhttp::peer_certificate(connection->socket->native_handle()) : crypto::x509_t {};
+    }
+
+    /**
+     * @brief Stop the HTTP timer and recover bytes read with the upgrade header.
+     */
+    static std::vector<std::uint8_t> release_upgrade_bytes(Request &request) {
+      if (const auto connection = request.connection.lock()) {
+        connection->cancel_timeout();
+      }
+      std::vector<std::uint8_t> result(request.streambuf->size());
+      if (!result.empty()) {
+        boost::asio::buffer_copy(boost::asio::buffer(result), request.streambuf->data());
+        request.streambuf->consume(result.size());
+      }
+      return result;
     }
 
     std::function<int(SSL *)> verify;  ///< Callback that validates a client's TLS certificate after handshake.
@@ -714,6 +731,13 @@ namespace nvhttp {
     launch_session->client_cert = std::move(client->cert);
     launch_session->client_name = std::move(client->name);
     launch_session->productivity_secondary = util::from_view(get_arg(args, "productivitySecondary", "0")) != 0;
+    if (!launch_session->productivity_secondary) {
+      auto token = productivity_bulk::make_token();
+      if (token.empty()) {
+        return nullptr;
+      }
+      launch_session->productivity_bulk_token = std::move(token);
+    }
 
     // Generate the unique identifiers for this connection that we will send later during RTSP handshake
     std::array<unsigned char, 8> raw_payload;
@@ -1130,6 +1154,10 @@ namespace nvhttp {
     BOOST_LOG(debug) << "DESTINATION :: "sv << request->path;
 
     for (auto &[name, val] : request->header) {
+      // The bulk token is a session credential. Do not put it in the log.
+      if (boost::iequals(name, "X-Productivity-Token")) {
+        continue;
+      }
       BOOST_LOG(debug) << name << " -- " << val;
     }
 
@@ -1706,6 +1734,9 @@ namespace nvhttp {
       )
     );
     tree.put("root.gamesession", 1);
+    if (!launch_session->productivity_bulk_token.empty()) {
+      tree.put("root.productivityBulkToken", launch_session->productivity_bulk_token);
+    }
     if (display_assignment) {
       put_productivity_display(tree, *display_assignment);
     }
@@ -1854,6 +1885,9 @@ namespace nvhttp {
       )
     );
     tree.put("root.resume", 1);
+    if (!launch_session->productivity_bulk_token.empty()) {
+      tree.put("root.productivityBulkToken", launch_session->productivity_bulk_token);
+    }
     if (display_assignment) {
       put_productivity_display(tree, *display_assignment);
     }
@@ -2005,6 +2039,31 @@ namespace nvhttp {
     server.resource["^/displaylist$"]["GET"] = display_request;
   }
 
+  /** Route every HTTP upgrade explicitly so foreign protocols cannot reach bulk framing. */
+  void register_bulk_upgrade(https_server_t &server) {
+    server.on_upgrade = [](std::unique_ptr<SunshineHTTPS> &socket, req_https_t request) {
+      auto certificate = https_server_t::certificate(*request);
+      const std::string cert_pem = certificate ? crypto::pem(certificate) : std::string {};
+      const auto header = [&request](const char *name) -> std::string_view {
+        const auto found = request->header.find(name);
+        return found == request->header.end() ? std::string_view {} : std::string_view {found->second};
+      };
+      productivity_bulk::UpgradeRequest upgrade {
+        request->method,
+        request->path,
+        header("Connection"),
+        header("Upgrade"),
+        header("X-Productivity-Token"),
+      };
+      productivity_bulk::Session::upgrade(
+        socket,
+        upgrade,
+        cert_pem,
+        https_server_t::release_upgrade_bytes(*request)
+      );
+    };
+  }
+
   /**
    * @brief Require a verified pairing certificate on GameStream HTTPS connections (PR #6302).
    */
@@ -2082,6 +2141,7 @@ namespace nvhttp {
     http_server_t http_server;
     configure_client_verification(https_server);
 
+    register_bulk_upgrade(https_server);
     https_server.default_resource["GET"] = not_found<SunshineHTTPS>;
     https_server.resource["^/serverinfo$"]["GET"] = serverinfo<SunshineHTTPS>;
     https_server.resource["^/pair$"]["GET"] = [](auto resp, auto req) {
@@ -2134,6 +2194,7 @@ namespace nvhttp {
     // Wait for any event
     shutdown_event->view();
 
+    productivity_bulk::Session::close_all();
     https_server.stop();
     http_server.stop();
 
@@ -2143,6 +2204,7 @@ namespace nvhttp {
 
   void erase_all_clients() {
     std::lock_guard lock {client_auth_mutex()};
+    productivity_bulk::Session::close_all();
     client_root = {};
     cert_chain.clear();
     save_state();
@@ -2153,6 +2215,7 @@ namespace nvhttp {
     bool removed = false;
     for (auto it = client_root.named_devices.begin(); it != client_root.named_devices.end();) {
       if ((*it).uuid == uuid) {
+        productivity_bulk::Session::close_client((*it).cert);
         it = client_root.named_devices.erase(it);
         removed = true;
       } else {
@@ -2170,6 +2233,9 @@ namespace nvhttp {
     for (auto &named_cert : client_root.named_devices) {
       if (named_cert.uuid == uuid) {
         named_cert.enabled = enabled;
+        if (!enabled) {
+          productivity_bulk::Session::close_client(named_cert.cert);
+        }
         rebuild_client_cert_chain();
         save_state();
         return true;
@@ -2217,6 +2283,10 @@ namespace nvhttp {
           const auto session = make_launch_session(false, request->parse_query_string(), request);
           response->write(session ? session->client_name : std::string {});
         };
+        server->resource["^/session-bulk-token$"]["GET"] = [](resp_https_t response, req_https_t request) {
+          const auto session = make_launch_session(false, request->parse_query_string(), request);
+          response->write(session ? session->productivity_bulk_token : std::string {});
+        };
         server->resource["^/launch$"]["GET"] = [raw = server.get()](resp_https_t response, req_https_t request) {
           launch(raw->host_audio, std::move(response), std::move(request));
         };
@@ -2225,6 +2295,7 @@ namespace nvhttp {
         };
       }
       server->resource["^/appasset$"]["GET"] = appasset;
+      register_bulk_upgrade(*server);
       register_display_routes(*server);
       handler_scope = server->handler_runner;
       return server;

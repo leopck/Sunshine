@@ -35,6 +35,7 @@
 #include <src/nvhttp.h>
 #include <src/process.h>
 #include <src/productivity_displays.h>
+#include <src/productivity_bulk.h>
 #include <src/rtsp.h>
 #include <src/utility.h>
 #include <src/uuid.h>
@@ -289,6 +290,41 @@ namespace {
     EXPECT_EQ(first->request("GET", path)->content.string(), "first");
     const auto denied = second->request("GET", "/displaylist")->content.string();
     EXPECT_NE(denied.find("status_code=\"403\""), std::string::npos);
+  }
+
+  /** Primary launch preparation returns fresh credentials; secondary sessions return none. */
+  TEST_F(PairedDisplayTest, GeneratesPrimaryBulkTokensAndOmitsSecondaryTokens) {
+    const bool fresh = config::sunshine.flags[config::flag::FRESH_STATE];
+    config::sunshine.flags[config::flag::FRESH_STATE] = true;
+    nvhttp::test_support::reset_client_state();
+    auto reset = util::fail_guard([fresh]() {
+      nvhttp::test_support::reset_client_state();
+      config::sunshine.flags[config::flag::FRESH_STATE] = fresh;
+    });
+    const auto credentials = crypto::gen_creds("bulk-token", 2048);
+    const auto cert = certificate_file.string() + "-bulk-cert";
+    const auto key = private_key_file.string() + "-bulk-key";
+    auto cleanup = util::fail_guard([&cert, &key]() {
+      std::error_code ec;
+      fs::remove(cert, ec);
+      fs::remove(key, ec);
+    });
+    std::ofstream {cert} << credentials.x509;
+    std::ofstream {key} << credentials.pkey;
+    ASSERT_FALSE(nvhttp::test_support::add_client("bulk-token", credentials.x509, true).empty());
+    SimpleWeb::Client<SimpleWeb::HTTPS> client {std::format("127.0.0.1:{}", port), false, cert, key};
+    std::jthread server_thread {[this]() { server->io_service->run(); }};
+    auto stop_io = util::fail_guard([this, &client]() {
+      client.stop();
+      server->io_service->stop();
+    });
+    const std::string path = "/session-bulk-token?appid=1&rikeyid=1&rikey=00112233445566778899AABBCCDDEEFF";
+    const auto first = client.request("GET", path)->content.string();
+    const auto second = client.request("GET", path)->content.string();
+    EXPECT_TRUE(productivity_bulk::valid_token(first));
+    EXPECT_TRUE(productivity_bulk::valid_token(second));
+    EXPECT_NE(first, second);
+    EXPECT_TRUE(client.request("GET", path + "&productivitySecondary=1")->content.string().empty());
   }
 
   /**

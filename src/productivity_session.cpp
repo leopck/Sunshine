@@ -12,12 +12,15 @@
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <list>
 #include <mutex>
 #include <optional>
 #include <utility>
 #include <vector>
 
 #include "logging.h"
+#include "productivity_bulk.h"
+#include "productivity/bulk_link.h"
 
 #if defined(_WIN32) || defined(SUNSHINE_TESTS)
   #ifdef _WIN32
@@ -48,6 +51,7 @@ namespace stream {
     constexpr std::uint64_t max_snapshot_bytes = 64ULL * 1024 * 1024;
     constexpr std::uint64_t max_archive_bytes = 16ULL * 1024 * 1024 * 1024;
     constexpr std::size_t max_waiting_transfers = 2;
+    constexpr std::size_t max_started_transfers = 8;  ///< The shared connection drops older started copies itself.
     constexpr std::uint32_t snapshot_format = 1;
     constexpr std::uint32_t archive_format = 2;
     // Snapshots up to this size move through RAM on both ends; larger
@@ -260,6 +264,9 @@ namespace stream {
       std::vector<std::uint8_t> buffer;  ///< In-memory payload, used when fd is -1.
       clock::time_point enqueued_at;
       clock::time_point first_sent_at;
+      bool enet_started = false;
+      bool bulk = false;
+      bool bulk_failed = false;  ///< Refused or interrupted once; use ENet instead of trying again.
     };
 
     struct receive_t {
@@ -270,6 +277,7 @@ namespace stream {
       std::uint64_t total = 0;
       std::uint64_t received = 0;
       std::uint64_t last_acked = 0;
+      bool bulk = false;
       FILE *file = nullptr;
       std::vector<std::uint8_t> buffer;
       clock::time_point started_at;
@@ -281,13 +289,107 @@ namespace stream {
       std::uint64_t chunks = 0;
     };
 
+    class Source final: public productivity::bulk::ByteSource {
+    public:
+      explicit Source(transfer_t &transfer): transfer(transfer) {}
+
+      Result read(std::uint8_t *out, std::size_t capacity, std::size_t &size) override {
+        size = 0;
+        if (offset >= transfer.total) {
+          return Result::End;
+        }
+        const auto wanted = static_cast<std::size_t>(std::min<std::uint64_t>(capacity, transfer.total - offset));
+        if (transfer.fd < 0) {
+          std::memcpy(out, transfer.buffer.data() + offset, wanted);
+        } else {
+#if defined(_WIN32) || defined(SUNSHINE_TESTS)
+          if (_lseeki64(transfer.fd, static_cast<long long>(offset), SEEK_SET) != static_cast<long long>(offset) ||
+              (wanted && _read(transfer.fd, out, static_cast<unsigned int>(wanted)) != static_cast<int>(wanted))) {
+            return Result::Error;
+          }
+#else
+          return Result::Error;
+#endif
+        }
+        size = wanted;
+        offset += wanted;
+        return Result::Data;
+      }
+
+    private:
+      transfer_t &transfer;
+      std::uint64_t offset = 0;
+    };
+
+    class Sink final: public productivity::bulk::ByteSink {
+    public:
+      Sink(impl_t &owner, std::uint32_t id): owner(owner), id(id) {}
+      ~Sink() override {
+        if (active) {
+          abort();
+        }
+      }
+
+      bool write(const std::uint8_t *data, std::size_t size) override {
+        std::lock_guard lock {owner.receive_mutex};
+        auto &receive = owner.receive;
+        if (!active || !receive.bulk || receive.id != id || size > receive.total - receive.received) {
+          return false;
+        }
+        if (receive.in_memory) {
+          receive.buffer.insert(receive.buffer.end(), data, data + size);
+        } else if (size && std::fwrite(data, 1, size, receive.file) != size) {
+          return false;
+        }
+        receive.received += size;
+        return true;
+      }
+
+      bool finish() override {
+        std::lock_guard lock {owner.receive_mutex};
+        auto &receive = owner.receive;
+        if (!active || !receive.bulk || receive.id != id || receive.received != receive.total) {
+          return false;
+        }
+        active = false;
+        const auto in_memory = receive.in_memory;
+        const auto started = receive.started_at;
+        if (!owner.apply_completed()) {
+          return false;
+        }
+        owner.reset_receive();
+        owner.record_completed(false, in_memory, started);
+        return true;
+      }
+
+      void abort() noexcept override {
+        if (!active) {
+          return;
+        }
+        active = false;
+        std::lock_guard lock {owner.receive_mutex};
+        if (owner.receive.bulk && owner.receive.id == id) {
+          owner.reset_receive();
+        }
+      }
+
+    private:
+      impl_t &owner;
+      std::uint32_t id;
+      bool active = true;
+    };
+
     std::atomic<bool> running {false};
     std::atomic<bool> summary_logged {false};
     ClipboardAcl acl = ClipboardAcl::Bidirectional;
     std::uint32_t next_id = 2;
+    std::uint32_t next_bulk_receive_id = 1;
     receive_t receive;
     std::mutex outgoing_mutex;
-    std::deque<transfer_t> outgoing;
+    std::list<transfer_t> outgoing;
+    std::mutex bulk_mutex;
+    std::weak_ptr<productivity_bulk::Session> bulk;
+    std::mutex receive_mutex;
     wake_fn_t wake;
     std::mutex telemetry_mutex;
     Telemetry stats;
@@ -325,6 +427,65 @@ namespace stream {
       if (wake) {
         wake();
       }
+    }
+
+    std::shared_ptr<productivity_bulk::Session> attached_bulk() {
+      std::lock_guard lock {bulk_mutex};
+      auto session = bulk.lock();
+      return session && session->attached() ? session : nullptr;
+    }
+
+    void offer_bulk(std::uint32_t id) {
+      auto session = attached_bulk();
+      if (!session) {
+        return;
+      }
+      std::unique_ptr<productivity::bulk::ByteSource> source;
+      std::uint32_t format = 0;
+      std::uint64_t total = 0;
+      std::chrono::steady_clock::time_point enqueued;
+      std::chrono::steady_clock::time_point first_sent;
+      {
+        std::lock_guard lock {outgoing_mutex};
+        auto found = std::find_if(outgoing.begin(), outgoing.end(), [id](const transfer_t &item) {
+          return item.id == id;
+        });
+        if (found == outgoing.end() || found->bulk || found->bulk_failed || found->enet_started || !running) {
+          return;
+        }
+        // An ENet transfer must drain atomically before a new bulk transfer starts.
+        const bool enet_active = std::any_of(outgoing.begin(), found, [](const transfer_t &item) {
+          return item.enet_started;
+        });
+        if (enet_active) {
+          return;
+        }
+        found->bulk = true;
+        found->first_sent_at = clock::now();
+        enqueued = found->enqueued_at;
+        first_sent = found->first_sent_at;
+        format = found->format;
+        total = found->total;
+        source = std::make_unique<Source>(*found);
+      }
+      {
+        std::lock_guard lock {telemetry_mutex};
+        stats.last_enqueue_to_first_send_us = elapsed_us(enqueued, first_sent);
+      }
+      if (!session->sendClipboard(id, format, total, std::move(source))) {
+        std::lock_guard lock {outgoing_mutex};
+        auto found = std::find_if(outgoing.begin(), outgoing.end(), [id](const transfer_t &item) {
+          return item.id == id;
+        });
+        if (found != outgoing.end() && found->bulk) {
+          found->bulk = false;
+          found->bulk_failed = true;
+        }
+      } else {
+        return;
+      }
+      // The control thread may already have skipped this transfer.
+      notify();
     }
 
     void record_completed(bool sent, bool in_memory, clock::time_point started) {
@@ -435,15 +596,37 @@ namespace stream {
       outgoing.clear();
     }
 
+    /**
+     * @brief Make room for the newest copy. Call with outgoing_mutex held.
+     *
+     * Only the newest clipboard content matters, so it replaces a waiting copy that has not
+     * started. Refusing it would make the other PC paste older content.
+     */
+    bool make_room() {
+      if (outgoing.size() < max_waiting_transfers) {
+        return true;
+      }
+      auto &newest = outgoing.back();
+      if (newest.bulk || newest.enet_started) {
+        return outgoing.size() < max_started_transfers;
+      }
+#if defined(_WIN32) || defined(SUNSHINE_TESTS)
+      close_fd(newest.fd);
+#endif
+      outgoing.pop_back();
+      return true;
+    }
+
     void enqueue(std::uint32_t format, std::uint64_t total, int fd) {
 #if defined(_WIN32) || defined(SUNSHINE_TESTS)
       if (!running || !valid_format_size(format, total)) {
         close_fd(fd);
         return;
       }
+      std::uint32_t transfer_id = 0;
       {
         std::lock_guard lock {outgoing_mutex};
-        if (!running || outgoing.size() >= max_waiting_transfers) {
+        if (!running || !make_room()) {
           close_fd(fd);
           return;
         }
@@ -454,9 +637,11 @@ namespace stream {
         transfer.fd = fd;
         transfer.enqueued_at = clock::now();
         next_id += 2;
+        transfer_id = transfer.id;
         outgoing.push_back(std::move(transfer));
       }
       notify();
+      offer_bulk(transfer_id);
 #else
       (void) format;
       (void) total;
@@ -468,9 +653,10 @@ namespace stream {
       if (!running || format != snapshot_format || bytes.size() > in_memory_staging_max_bytes) {
         return false;
       }
+      std::uint32_t transfer_id = 0;
       {
         std::lock_guard lock {outgoing_mutex};
-        if (!running || outgoing.size() >= max_waiting_transfers) {
+        if (!running || !make_room()) {
           return false;
         }
         transfer_t transfer;
@@ -480,9 +666,11 @@ namespace stream {
         transfer.buffer = std::move(bytes);
         transfer.enqueued_at = clock::now();
         next_id += 2;
+        transfer_id = transfer.id;
         outgoing.push_back(std::move(transfer));
       }
       notify();
+      offer_bulk(transfer_id);
       return true;
     }
 
@@ -517,6 +705,7 @@ namespace stream {
     }
 
     void handle_packet(const std::string_view &payload, const send_fn_t &send) {
+      std::lock_guard receive_lock {receive_mutex};
       const auto *bytes = reinterpret_cast<const std::uint8_t *>(payload.data());
       if (payload.size() < payload_header_size) {
         fail_receive(send, 0, 0, 0, false);
@@ -625,16 +814,42 @@ namespace stream {
     }
 
     bool has_pending_output() {
+      const auto bulk_session = attached_bulk();
       std::lock_guard lock {outgoing_mutex};
       if (!running || outgoing.empty()) {
         return false;
       }
       const auto &active = outgoing.front();
+      if (active.bulk) {
+        return false;
+      }
+      if (!active.enet_started && !active.bulk_failed && bulk_session) {
+        return true;
+      }
       return (active.sent < active.total || active.total == 0) &&
              (active.sent - active.acked < max_flight_bytes);
     }
 
     void pump(const send_fn_t &send) {
+      const auto bulk_session = attached_bulk();
+      std::uint32_t bulk_id = 0;
+      {
+        std::lock_guard lock {outgoing_mutex};
+        if (!running || outgoing.empty()) {
+          return;
+        }
+        const auto &front = outgoing.front();
+        if (front.bulk) {
+          return;
+        }
+        if (!front.enet_started && !front.bulk_failed && bulk_session) {
+          bulk_id = front.id;
+        }
+      }
+      if (bulk_id) {
+        offer_bulk(bulk_id);
+        return;
+      }
       const auto pass = pump_slice(send);
       if (!pass.active) {
         return;
@@ -656,9 +871,9 @@ namespace stream {
         std::uint64_t transfer_total = 0;
         std::uint64_t offset = 0;
         int fd = -1;
-        // Only this thread removes or changes the active transfer, and deque
-        // growth keeps element references valid, so the pointer stays usable
-        // after the lock is released.
+        // Only this thread removes or changes the active transfer, and list
+        // elements never move, so the pointer stays usable after the lock is
+        // released.
         const std::uint8_t *chunk = nullptr;
         {
           std::lock_guard lock {outgoing_mutex};
@@ -667,6 +882,9 @@ namespace stream {
           }
           auto &active = outgoing.front();
           pass.active = true;
+          if (active.bulk) {
+            return pass;
+          }
           if (active.sent - active.acked >= max_flight_bytes) {
             pass.stalled = true;
             return pass;
@@ -682,6 +900,7 @@ namespace stream {
           if (fd < 0) {
             chunk = active.buffer.data() + offset;
           }
+          active.enet_started = true;
           if (offset == 0) {
             active.first_sent_at = clock::now();
             const auto waited = elapsed_us(active.enqueued_at, active.first_sent_at);
@@ -868,6 +1087,95 @@ namespace stream {
     (void) allow_extended_formats;
     return false;
 #endif
+  }
+
+  void ProductivityClipboard::attachBulk(std::weak_ptr<productivity_bulk::Session> session) {
+    {
+      std::lock_guard lock {impl->bulk_mutex};
+      impl->bulk = std::move(session);
+    }
+    impl->notify();
+  }
+
+  std::unique_ptr<productivity::bulk::ByteSink>
+  ProductivityClipboard::makeBulkSink(std::uint32_t format, std::uint64_t total) {
+    if (!impl->running || impl->acl != ClipboardAcl::Bidirectional || !valid_format_size(format, total)) {
+      return {};
+    }
+    std::lock_guard lock {impl->receive_mutex};
+    impl->reset_receive();
+    auto &receive = impl->receive;
+    receive.bulk = true;
+    receive.id = impl->next_bulk_receive_id++;
+    receive.format = format;
+    receive.total = total;
+    receive.started_at = std::chrono::steady_clock::now();
+    if (format == snapshot_format && total <= in_memory_staging_max_bytes) {
+      receive.in_memory = true;
+      receive.buffer.reserve(static_cast<std::size_t>(total));
+    } else {
+      receive.file = create_temp_file();
+      if (!receive.file) {
+        impl->reset_receive();
+        return {};
+      }
+    }
+    return std::make_unique<ProductivityClipboard::impl_t::Sink>(*impl, receive.id);
+  }
+
+  void ProductivityClipboard::bulkSent(std::uint64_t serial) {
+    bool completed = false;
+    bool in_memory = false;
+    ProductivityClipboard::impl_t::clock::time_point started;
+    {
+      std::lock_guard lock {impl->outgoing_mutex};
+      auto found = std::find_if(impl->outgoing.begin(), impl->outgoing.end(), [serial](const auto &item) {
+        return item.bulk && item.id == serial;
+      });
+      if (found != impl->outgoing.end()) {
+        in_memory = found->fd < 0;
+        started = found->first_sent_at;
+#if defined(_WIN32) || defined(SUNSHINE_TESTS)
+        close_fd(found->fd);
+#endif
+        impl->outgoing.erase(found);
+        completed = true;
+      }
+    }
+    if (completed) {
+      impl->record_completed(true, in_memory, started);
+      impl->notify();
+    }
+  }
+
+  void ProductivityClipboard::bulkAborted(std::uint64_t serial, std::uint32_t, std::uint64_t,
+                                          std::uint32_t, std::unique_ptr<productivity::bulk::ByteSource>) {
+    bool retry = false;
+    {
+      std::lock_guard lock {impl->outgoing_mutex};
+      auto found = std::find_if(impl->outgoing.begin(), impl->outgoing.end(), [serial](const auto &item) {
+        return item.bulk && item.id == serial;
+      });
+      if (found == impl->outgoing.end()) {
+        return;
+      }
+      if (std::next(found) != impl->outgoing.end()) {
+        // A newer copy replaces this one.
+#if defined(_WIN32) || defined(SUNSHINE_TESTS)
+        close_fd(found->fd);
+#endif
+        impl->outgoing.erase(found);
+      } else {
+        found->bulk = false;
+        found->bulk_failed = true;
+        found->sent = 0;
+        found->acked = 0;
+        retry = true;
+      }
+    }
+    if (retry) {
+      impl->notify();
+    }
   }
 
   void ProductivityClipboard::stop() {

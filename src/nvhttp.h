@@ -25,6 +25,7 @@
 
 // local includes
 #include "crypto.h"
+#include "productivity_displays.h"
 
 namespace display_device {
   struct EnumeratedDevice;
@@ -32,7 +33,6 @@ namespace display_device {
 
 namespace productivity {
   struct display_assignment_t;
-  struct display_info_t;
 }
 
 namespace video {

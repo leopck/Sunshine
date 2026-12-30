@@ -10,6 +10,17 @@
 #include <memory>
 #include <string_view>
 
+namespace productivity {
+  namespace bulk {
+    class ByteSink;
+    class ByteSource;
+  }
+}
+
+namespace productivity_bulk {
+  class Session;
+}
+
 namespace stream {
   /**
    * @brief Control-stream V2 message type for native clipboard packets.
@@ -82,6 +93,17 @@ namespace stream {
 
     ProductivityClipboard(const ProductivityClipboard &) = delete;
     ProductivityClipboard &operator=(const ProductivityClipboard &) = delete;
+
+    /** Use this connection for new transfers; an empty pointer restores ENet fallback. */
+    void attachBulk(std::weak_ptr<productivity_bulk::Session> session);
+
+    /** Create staging for one authenticated incoming bulk clipboard transfer. */
+    std::unique_ptr<productivity::bulk::ByteSink> makeBulkSink(std::uint32_t format, std::uint64_t total);
+
+    /** Complete or return an outgoing bulk transfer to the common queue. */
+    void bulkSent(std::uint64_t serial);
+    void bulkAborted(std::uint64_t serial, std::uint32_t format, std::uint64_t total,
+                     std::uint32_t reason, std::unique_ptr<productivity::bulk::ByteSource> source);
 
     /**
      * @brief Start native clipboard capture after the encrypted stream is ready.

@@ -40,6 +40,7 @@
 #include "logging.h"
 #include "network.h"
 #include "platform/common.h"
+#include "productivity_bulk.h"
 #include "productivity_session.h"
 #include "productivity_video.h"
 #include "process.h"
@@ -768,9 +769,11 @@ namespace stream {
       safe::mail_raw_t::event_t<video::hdr_info_t> hdr_queue;  ///< Queue of HDR metadata awaiting control-channel delivery.
     } control;  ///< Runtime state for the encrypted GameStream control channel.
     std::unique_ptr<ProductivityClipboard> clipboard;  ///< Optional per-session clipboard synchronization and worker state.
+    std::shared_ptr<productivity_bulk::Session> bulk;  ///< Authenticated clipboard and loopback-service transport.
 
     std::uint32_t launch_session_id;  ///< RTSP launch-session ID associated with this stream.
     std::string client_cert;  ///< PEM certificate for the paired client owning the stream.
+    std::string productivity_bulk_token;  ///< Per-launch credential; empty for secondary and non-negotiated sessions.
     std::string client_name;  ///< Friendly client name from initial pairing.
     std::string input_session_id;  ///< Stable client identity used to retain input devices across resume.
     bool productivity_secondary {false};  ///< True for secondary per-monitor sessions without audio capture.
@@ -2682,8 +2685,12 @@ namespace stream {
 
       session.shutdown_event->raise(true);
 
-      // Stop accepting new clipboard work without joining the Windows worker on
-      // the latency-sensitive control thread. Destruction happens in join().
+      // The bulk worker may currently return an aborted capture to the clipboard
+      // queue. Stop and join it before stopping native clipboard capture.
+      if (session.bulk) {
+        session.bulk->stop();
+      }
+      // Do not join the Windows clipboard worker on the control thread.
       if (session.clipboard) {
         session.clipboard->stop();
       }
@@ -2716,9 +2723,9 @@ namespace stream {
       BOOST_LOG(debug) << "Waiting for control to end..."sv;
       session.controlEnd.view();
 
-      // Clipboard files, the Windows clipboard monitor, and outgoing descriptors
-      // are released after the control writer has stopped.
+      // Join the clipboard worker before releasing the session object it references.
       session.clipboard.reset();
+      session.bulk.reset();
       // Reset input on session stop to avoid stuck repeated keys
       BOOST_LOG(debug) << "Resetting Input..."sv;
       input::reset(session.input, session.mail);
@@ -2763,12 +2770,12 @@ namespace stream {
       session.input = input::alloc(session.mail, session.input_session_id);
       session.control.expected_peer_address = addr_string;
 
-#ifdef _WIN32
       const auto clipboard_acl = resolve_clipboard_acl(
         config::input.clipboard_sync,
         config::input.clipboard_client_acl,
         session.client_name
       );
+#if defined(_WIN32) || defined(SUNSHINE_TESTS)
       if (!session.productivity_secondary &&
           clipboard_acl != ClipboardAcl::Off &&
           (session.config.mlFeatureFlags & ML_FF_CLIPBOARD_V1) &&
@@ -2789,6 +2796,27 @@ namespace stream {
         }
       }
 #endif
+      if (!session.productivity_secondary && !session.productivity_bulk_token.empty() &&
+          (session.config.mlFeatureFlags & ML_FF_PRODUCTIVITY_BULK_V1)) {
+        productivity_bulk::ServiceConfig services {
+          config::productivity.drive,
+          config::productivity.print,
+          config::productivity.mic,
+          config::productivity.drive_port,
+          config::productivity.print_port,
+          config::productivity.mic_port,
+        };
+        session.bulk = productivity_bulk::Session::create(
+          session.productivity_bulk_token,
+          session.client_cert,
+          clipboard_acl,
+          session.clipboard.get(),
+          services
+        );
+        if (session.clipboard) {
+          session.clipboard->attachBulk(session.bulk);
+        }
+      }
       BOOST_LOG(debug) << "Expecting incoming session connections from "sv << addr_string;
 
       // Insert this session into the session list
@@ -2834,6 +2862,7 @@ namespace stream {
       session->shutdown_event = mail->event<bool>(mail::shutdown);
       session->launch_session_id = launch_session.id;
       session->client_cert = launch_session.client_cert;
+      session->productivity_bulk_token = launch_session.productivity_bulk_token;
       session->client_name = launch_session.client_name;
       session->productivity_secondary = launch_session.productivity_secondary;
       const auto base_input_id = launch_session.client_cert.empty() ? launch_session.unique_id : launch_session.client_cert;

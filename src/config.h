@@ -303,6 +303,18 @@ namespace config {
   };
 
   /**
+   * @brief Loopback productivity services shared over the bulk connection.
+   */
+  struct productivity_t {
+    bool drive;  ///< Expose the local drive helper while a bulk connection is attached.
+    bool print;  ///< Expose the local print relay while a bulk connection is attached.
+    bool mic;  ///< Accept microphone streams and connect them to the local microphone helper.
+    int drive_port;  ///< Loopback TCP port for the drive helper.
+    int print_port;  ///< Loopback TCP port for the print relay.
+    int mic_port;  ///< Loopback TCP port for the microphone helper.
+  };
+
+  /**
    * @brief Input emulation settings loaded from configuration.
    */
   struct input_t {
@@ -462,6 +474,7 @@ namespace config {
   extern audio_t audio;
   extern stream_t stream;
   extern nvhttp_t nvhttp;
+  extern productivity_t productivity;
   extern input_t input;
   extern sunshine_t sunshine;
 

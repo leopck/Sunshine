@@ -109,6 +109,7 @@ namespace rtsp_stream {
     std::string rtsp_url_scheme;  ///< URL scheme selected by the RTSP SETUP flow.
     uint32_t rtsp_iv_counter;  ///< Counter value mixed into encrypted RTSP IVs.
     std::string client_cert;  ///< PEM certificate for the paired Moonlight client.
+    std::string productivity_bulk_token;  ///< Per-launch bulk credential; empty for secondary sessions and RNG failures.
     std::string pinned_display;  ///< Optional host display selector pinned for this session; empty = unpinned.
     bool productivity_secondary = false;  ///< True for secondary per-monitor sessions without audio capture.
   };

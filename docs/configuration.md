@@ -1085,6 +1085,141 @@ consent prompt for directory ACLs, so the Web UI shows setup steps for correctin
     </tr>
 </table>
 
+### productivity_drive
+
+<table>
+    <tr>
+        <td>Description</td>
+        <td colspan="2">
+            Allow the local drive helper to connect through an active productivity bulk connection.
+            The helper listener binds to 127.0.0.1 only. It exists only while the bulk connection is active.
+        </td>
+    </tr>
+    <tr>
+        <td>Default</td>
+        <td colspan="2">@code{}
+            disabled
+            @endcode</td>
+    </tr>
+    <tr>
+        <td>Example</td>
+        <td colspan="2">@code{}
+            productivity_drive = enabled
+            @endcode</td>
+    </tr>
+</table>
+
+### productivity_print
+
+<table>
+    <tr>
+        <td>Description</td>
+        <td colspan="2">
+            Allow the local print relay to connect through an active productivity bulk connection.
+            The relay listener binds to 127.0.0.1 only. It exists only while the bulk connection is active.
+        </td>
+    </tr>
+    <tr>
+        <td>Default</td>
+        <td colspan="2">@code{}
+            disabled
+            @endcode</td>
+    </tr>
+    <tr>
+        <td>Example</td>
+        <td colspan="2">@code{}
+            productivity_print = enabled
+            @endcode</td>
+    </tr>
+</table>
+
+### productivity_mic
+
+<table>
+    <tr>
+        <td>Description</td>
+        <td colspan="2">
+            Accept microphone streams from the client and connect them to the local microphone helper.
+            Host connections to the helper use 127.0.0.1 only.
+        </td>
+    </tr>
+    <tr>
+        <td>Default</td>
+        <td colspan="2">@code{}
+            disabled
+            @endcode</td>
+    </tr>
+    <tr>
+        <td>Example</td>
+        <td colspan="2">@code{}
+            productivity_mic = enabled
+            @endcode</td>
+    </tr>
+</table>
+
+### productivity_drive_port
+
+<table>
+    <tr>
+        <td>Description</td>
+        <td colspan="2">Loopback TCP port used by the local drive helper.</td>
+    </tr>
+    <tr>
+        <td>Default</td>
+        <td colspan="2">@code{}
+            8090
+            @endcode</td>
+    </tr>
+    <tr>
+        <td>Example</td>
+        <td colspan="2">@code{}
+            productivity_drive_port = 8090
+            @endcode</td>
+    </tr>
+</table>
+
+### productivity_print_port
+
+<table>
+    <tr>
+        <td>Description</td>
+        <td colspan="2">Loopback TCP port used by the local print relay.</td>
+    </tr>
+    <tr>
+        <td>Default</td>
+        <td colspan="2">@code{}
+            9100
+            @endcode</td>
+    </tr>
+    <tr>
+        <td>Example</td>
+        <td colspan="2">@code{}
+            productivity_print_port = 9100
+            @endcode</td>
+    </tr>
+</table>
+
+### productivity_mic_port
+
+<table>
+    <tr>
+        <td>Description</td>
+        <td colspan="2">Loopback TCP port used by the local microphone helper.</td>
+    </tr>
+    <tr>
+        <td>Default</td>
+        <td colspan="2">@code{}
+            9200
+            @endcode</td>
+    </tr>
+    <tr>
+        <td>Example</td>
+        <td colspan="2">@code{}
+            productivity_mic_port = 9200
+            @endcode</td>
+    </tr>
+</table>
+
 ### keybindings
 
 <table>

@@ -12,10 +12,15 @@
 
 // standard includes
 #include <array>
+#include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <format>
+#include <latch>
+#include <memory>
 #include <optional>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -78,6 +83,19 @@ namespace rtsp_stream {
    * @return True if the listener closes without another accept.
    */
   bool test_shutdown_during_retry();
+
+  /**
+   * @brief Drive launch-session expiry on a private server.
+   * @param timeout Launch timeout to configure while running the probe.
+   * @return True if an overlapping launch is refused while pending, cleared on timeout, and accepted afterwards.
+   */
+  bool test_launch_session_expiry(std::chrono::milliseconds timeout);
+
+  /**
+   * @brief Verify that a queued expiry completion for an earlier launch cannot evict a newer launch.
+   * @return True if the replacement launch remains pending after the stale timeout callback runs.
+   */
+  bool test_stale_expiry_preserves_replacement();
 
   /**
    * @brief Release a parsed RTSP message and its allocation.
@@ -376,4 +394,71 @@ TEST(RtspLaunchSlotTest, RefusesOverlappingLaunchUntilCleared) {
 
   EXPECT_TRUE(rtsp_stream::launch_session_raise(second));
   EXPECT_TRUE(rtsp_stream::has_pending_launch());
+}
+
+/**
+ * @brief A new launch is accepted after the previous pending launch times out.
+ */
+TEST(RtspLaunchSlotTest, AcceptsLaunchAfterExpiry) {
+  using namespace std::chrono_literals;
+  EXPECT_TRUE(rtsp_stream::test_launch_session_expiry(10ms));
+}
+
+/**
+ * @brief A queued timeout callback for a cleared launch must not evict its replacement.
+ */
+TEST(RtspLaunchSlotTest, StaleExpiryDoesNotEvictReplacementLaunch) {
+  EXPECT_TRUE(rtsp_stream::test_stale_expiry_preserves_replacement());
+}
+
+/**
+ * @brief Concurrent launch raises accept exactly one caller and keep the slot consistent across rounds.
+ */
+TEST(RtspLaunchSlotTest, ConcurrentRaisesAcceptExactlyOne) {
+  constexpr int thread_count = 8;
+  constexpr int rounds = 32;
+
+  ASSERT_FALSE(rtsp_stream::has_pending_launch());
+
+  for (int round = 0; round < rounds; ++round) {
+    const auto base_id = static_cast<uint32_t>(890000 + round * thread_count);
+    std::latch start {thread_count};
+    std::atomic<int> successes {0};
+    std::atomic<uint32_t> winner_id {0};
+    std::vector<std::jthread> threads;
+    threads.reserve(thread_count);
+
+    for (int i = 0; i < thread_count; ++i) {
+      const auto id = base_id + static_cast<uint32_t>(i);
+      threads.emplace_back([&, id]() {
+        auto candidate = std::make_shared<rtsp_stream::launch_session_t>();
+        candidate->id = id;
+        candidate->unique_id = std::format("concurrent-{}", id);
+        start.arrive_and_wait();
+        if (rtsp_stream::launch_session_raise(candidate)) {
+          ++successes;
+          winner_id.store(id, std::memory_order_relaxed);
+        }
+      });
+    }
+    threads.clear();
+
+    const auto winner = winner_id.load(std::memory_order_relaxed);
+    auto clear_guard = util::fail_guard([winner, base_id]() {
+      if (winner != 0) {
+        rtsp_stream::launch_session_clear(winner);
+      }
+      if (rtsp_stream::has_pending_launch()) {
+        for (int i = 0; i < thread_count; ++i) {
+          rtsp_stream::launch_session_clear(base_id + static_cast<uint32_t>(i));
+        }
+      }
+    });
+
+    ASSERT_EQ(successes.load(), 1);
+    ASSERT_NE(winner, 0U);
+    EXPECT_TRUE(rtsp_stream::has_pending_launch());
+  }
+
+  EXPECT_FALSE(rtsp_stream::has_pending_launch());
 }
