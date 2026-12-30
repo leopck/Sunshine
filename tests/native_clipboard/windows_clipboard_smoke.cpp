@@ -10,6 +10,7 @@
 #include <io.h>
 #include <sys/stat.h>
 
+#include <atomic>
 #include <algorithm>
 #include <cerrno>
 #include <chrono>
@@ -1160,6 +1161,56 @@ TEST_F(NativeClipboardTest, SkipsUnknownRepresentationAndAppliesFollowingText) {
   receiver.stop();
   EXPECT_FALSE(echo.available());
   EXPECT_FALSE(echoBuffers.available());
+}
+
+// Two sessions that pass each copy on to the other must not send it in circles.
+TEST_F(NativeClipboardTest, ConnectedManagersStopAfterOneRoundButRepeatUserCopies) {
+  Manager first;
+  Manager second;
+  std::atomic<int> sent {0};
+  const auto connect = [&sent](Manager &from, Manager &to) {
+    return from.start(
+      [&](std::uint32_t format, std::uint64_t total, int fd) {
+        ++sent;
+        to.applyRemote(format, total, fd);
+      },
+      syncDesktop,
+      {},
+      [&](std::uint32_t format, Bytes &&bytes) {
+        ++sent;
+        return to.applyRemoteBuffer(format, std::move(bytes));
+      },
+      {}
+    );
+  };
+  ASSERT_TRUE(connect(first, second));
+  ASSERT_TRUE(connect(second, first));
+  const auto copyByUser = [](const Bytes &text) {
+    ClipboardGuard clipboard;
+    return clipboard.open && EmptyClipboard() && setBytes(CF_UNICODETEXT, text);
+  };
+  const auto settledCount = [&sent]() {
+    int last = -1;
+    for (int i = 0; i < 20 && last != sent; ++i) {
+      last = sent;
+      std::this_thread::sleep_for(std::chrono::milliseconds(700));
+    }
+    return static_cast<int>(sent);
+  };
+
+  const auto text = wideBytes(L"Copied once by the user");
+  ASSERT_TRUE(waitUntil([&] { return copyByUser(text); }));
+  ASSERT_TRUE(waitUntil([&] { return sent > 0; }));
+  const int afterFirst = settledCount();
+  EXPECT_LE(afterFirst, 4);
+  EXPECT_EQ(getBytes(CF_UNICODETEXT), std::optional<Bytes> {text});
+
+  // The same text again is a new copy by the user, so it must be sent again.
+  ASSERT_TRUE(waitUntil([&] { return copyByUser(text); }));
+  ASSERT_TRUE(waitUntil([&] { return sent > afterFirst; }));
+  EXPECT_LE(settledCount(), afterFirst + 4);
+  first.stop();
+  second.stop();
 }
 
 TEST_F(NativeClipboardTest, ReadOnlyModeRejectsRemoteSnapshotsWithoutClipboardChanges) {

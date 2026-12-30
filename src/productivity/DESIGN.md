@@ -118,6 +118,10 @@ RAM buffers use `SendBufferCallback` and `applyRemoteBuffer`. Files use
   the limit of two waiting transfers.
 - The worker parses a memory snapshot in place. It does not copy payloads
   before the `HGLOBAL` allocation, and it creates no file.
+- Applied remote content carries a private marker format. A capture that has the
+  marker and equals the last sent content is an echo and is dropped. Without
+  this, two PCs connected to each other would pass one copy around forever. A
+  copy by the user has no marker and is always sent.
 - Freshness checks, the commit, and echo suppression are the same code for
   both paths.
 - File archives (up to 1 GiB) and large snapshots keep `%TEMP%` staging and

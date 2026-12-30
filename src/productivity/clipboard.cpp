@@ -1003,6 +1003,7 @@ bool serializeFiles(std::vector<FileEntry> &entries,
       if (!readWholeSource(entry, output.get(), digest)) {
         return false;
       }
+      entry.hash = digest;
       if (!seekFd(output.get(), recordOffset + 32, SEEK_SET) ||
           !writeFd(output.get(), digest.data(), digest.size()) ||
           !seekFd(output.get(), 0, SEEK_END)) {
@@ -1325,7 +1326,8 @@ CloneResult cloneClipboard(HWND owner, DWORD expectedSequence,
                            const std::array<FormatMap, kMaxRepresentations> &maps,
                            std::vector<Representation> &formats,
                            std::vector<std::wstring> &sources,
-                           std::uint32_t &outgoingFormat) {
+                           std::uint32_t &outgoingFormat,
+                           UINT remoteMarker, bool &fromRemote) {
   if (GetClipboardSequenceNumber() != expectedSequence) {
     return CloneResult::Stale;
   }
@@ -1336,6 +1338,7 @@ CloneResult cloneClipboard(HWND owner, DWORD expectedSequence,
   if (GetClipboardSequenceNumber() != expectedSequence) {
     return CloneResult::Stale;
   }
+  fromRemote = remoteMarker != 0 && IsClipboardFormatAvailable(remoteMarker);
   if (IsClipboardFormatAvailable(CF_HDROP)) {
     std::vector<std::uint8_t> bytes;
     if (!cloneGlobal(static_cast<HGLOBAL>(GetClipboardData(CF_HDROP)),
@@ -1384,12 +1387,38 @@ CloneResult cloneClipboard(HWND owner, DWORD expectedSequence,
   return formats.empty() ? CloneResult::NoContent : CloneResult::Success;
 }
 
+using ContentKey = std::array<std::uint8_t, 32>;
+
+// Identifies clipboard content, so that a copy that comes back can be recognized.
+bool contentKey(const std::vector<Representation> &formats,
+                const std::vector<FileEntry> &files, ContentKey &key) {
+  Sha256 hash;
+  for (const Representation &format : formats) {
+    const std::uint64_t size = format.bytes.size();
+    if (!hash.update(&format.kind, sizeof(format.kind)) ||
+        !hash.update(&size, sizeof(size)) ||
+        !hash.update(format.bytes.data(), format.bytes.size())) {
+      return false;
+    }
+  }
+  for (const FileEntry &file : files) {
+    if (!hash.update(&file.kind, sizeof(file.kind)) ||
+        !hash.update(&file.parent, sizeof(file.parent)) ||
+        !hash.update(&file.size, sizeof(file.size)) ||
+        !hash.update(file.hash.data(), file.hash.size()) ||
+        !hash.update(file.name.c_str(), file.name.size() + 1)) {
+      return false;
+    }
+  }
+  return hash.finish(key);
+}
+
 enum class CommitResult { Applied, Stale, Failed };
 
 CommitResult commitClipboard(HWND owner, DWORD expectedSequence,
                              std::vector<GlobalBuffer> &buffers,
                              const std::vector<UINT> &formats,
-                             bool &clipboardChanged) {
+                             UINT remoteMarker, bool &clipboardChanged) {
   clipboardChanged = false;
   if (buffers.empty() || buffers.size() != formats.size()) {
     return CommitResult::Failed;
@@ -1414,6 +1443,13 @@ CommitResult commitClipboard(HWND owner, DWORD expectedSequence,
       return CommitResult::Failed;
     }
     buffers[index].release();
+  }
+  // Other copies of this program see that the content came from a remote PC.
+  // Any later copy by the user empties the clipboard and removes the marker.
+  GlobalBuffer marker;
+  if (remoteMarker != 0 && marker.allocate(1) &&
+      SetClipboardData(remoteMarker, marker.get())) {
+    marker.release();
   }
   clipboard.close();
   return CommitResult::Applied;
@@ -2114,10 +2150,12 @@ struct Manager::Impl {
     const DWORD sequence = observedSequence;
     std::vector<Representation> formats;
     std::vector<std::wstring> sources;
+    std::vector<FileEntry> entries;
     std::uint32_t outgoingFormat = 0;
+    bool fromRemote = false;
     const CloneResult cloned =
         cloneClipboard(window, sequence, options.allowExtendedFormats, formatMaps,
-                       formats, sources, outgoingFormat);
+                       formats, sources, outgoingFormat, remoteMarker, fromRemote);
     if (cloned == CloneResult::OpenFailed) {
       if (!openRetryUsed) {
         openRetryUsed = true;
@@ -2141,9 +2179,9 @@ struct Manager::Impl {
     std::uint64_t totalBytes = 0;
     bool inMemory = false;
     bool serialized = false;
+    ContentKey key{};
     try {
       if (outgoingFormat == kFileArchiveFormatId) {
-        std::vector<FileEntry> entries;
         std::uint64_t fileBytes = 0;
         serialized = expandSources(sources, entries, fileBytes) &&
                      serializeFiles(entries, fileBytes, archive, totalBytes);
@@ -2157,7 +2195,13 @@ struct Manager::Impl {
     } catch (...) {
       serialized = false;
     }
-    if (!serialized || stopping) {
+    if (!serialized || stopping || !contentKey(formats, entries, key)) {
+      return;
+    }
+    // Two PCs that are connected to each other, or two sessions on one PC, pass
+    // remote content on. Stop when our own copy comes back, or it circles forever.
+    // A copy by the user has no marker and is always sent, even when it is equal.
+    if (fromRemote && sentAnything && key == lastSentKey) {
       return;
     }
     const DWORD current = GetClipboardSequenceNumber();
@@ -2177,10 +2221,14 @@ struct Manager::Impl {
         // A throwing transport drops this snapshot, as a false return does.
       }
       if (accepted) {
+        lastSentKey = key;
+        sentAnything = true;
         recordCapture(true, totalBytes, started);
       }
       return;
     }
+    lastSentKey = key;
+    sentAnything = true;
     try {
       // send() always owns archive.get(), including status errors and throws.
       const int raw = archive.release();
@@ -2240,8 +2288,8 @@ struct Manager::Impl {
           return;
         }
         bool changed = false;
-        const CommitResult result =
-            commitClipboard(hwnd, expectedSequence, buffers, nativeFormats, changed);
+        const CommitResult result = commitClipboard(
+            hwnd, expectedSequence, buffers, nativeFormats, remoteMarker, changed);
         if (result == CommitResult::Applied || changed) {
           noteRemoteSequence(hwnd);
           retirePublished();
@@ -2270,8 +2318,8 @@ struct Manager::Impl {
         return;
       }
       bool changed = false;
-      const CommitResult result =
-          commitClipboard(hwnd, expectedSequence, buffers, nativeFormats, changed);
+      const CommitResult result = commitClipboard(
+          hwnd, expectedSequence, buffers, nativeFormats, remoteMarker, changed);
       if (result == CommitResult::Applied) {
         noteRemoteSequence(hwnd);
         std::wstring oldRoot = std::move(publishedRoot);
@@ -2389,6 +2437,7 @@ struct Manager::Impl {
       }
     }
     preferredDropEffect = RegisterClipboardFormatW(L"Preferred DropEffect");
+    remoteMarker = RegisterClipboardFormatW(L"Productivity Remote Content");
     if (!AddClipboardFormatListener(hwnd)) {
       reportStartFailure("add-clipboard-format-listener", GetLastError());
       DestroyWindow(hwnd);
@@ -2460,6 +2509,9 @@ struct Manager::Impl {
 
   std::array<FormatMap, kMaxRepresentations> formatMaps{};
   UINT preferredDropEffect = 0;
+  UINT remoteMarker = 0;
+  ContentKey lastSentKey{};
+  bool sentAnything = false;
   DWORD observedSequence = 0;
   DWORD suppressedSequence = 0;
   DWORD publishedSequence = 0;
