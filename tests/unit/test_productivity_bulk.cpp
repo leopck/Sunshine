@@ -95,7 +95,7 @@ namespace {
 
     Mux::Callbacks callbacks() {
       Mux::Callbacks result;
-      result.on_open = [this](std::uint32_t, std::string_view service, std::string_view, bool) {
+      result.on_open = [](std::uint32_t, std::string_view service, std::string_view, bool) {
         if (service != "clipboard/1" && service != "drive/1" && service != "print/1") {
           return false;
         }
