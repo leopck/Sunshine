@@ -344,3 +344,36 @@ TEST(RtspAnnounceTest, ValidatesH263PlusDimensionsAfterApplyingResolutionCap) {
     EXPECT_TRUE(response.starts_with(std::format("RTSP/1.0 {} ", test_case.status))) << response;
   }
 }
+
+/**
+ * @brief A second launch while one is pending is refused instead of silently dropped.
+ */
+TEST(RtspLaunchSlotTest, RefusesOverlappingLaunchUntilCleared) {
+  auto first = std::make_shared<rtsp_stream::launch_session_t>();
+  first->id = 880001;
+  first->unique_id = "first";
+
+  auto second = std::make_shared<rtsp_stream::launch_session_t>();
+  second->id = 880002;
+  second->unique_id = "second";
+
+  ASSERT_FALSE(rtsp_stream::has_pending_launch());
+  ASSERT_TRUE(rtsp_stream::launch_session_raise(first));
+  auto clear_guard = util::fail_guard([&]() {
+    rtsp_stream::launch_session_clear(first->id);
+    rtsp_stream::launch_session_clear(second->id);
+  });
+
+  EXPECT_TRUE(rtsp_stream::has_pending_launch());
+  EXPECT_FALSE(rtsp_stream::launch_session_raise(second));
+
+  // Clearing an unrelated session ID must leave the pending launch in place.
+  rtsp_stream::launch_session_clear(second->id);
+  EXPECT_TRUE(rtsp_stream::has_pending_launch());
+
+  rtsp_stream::launch_session_clear(first->id);
+  EXPECT_FALSE(rtsp_stream::has_pending_launch());
+
+  EXPECT_TRUE(rtsp_stream::launch_session_raise(second));
+  EXPECT_TRUE(rtsp_stream::has_pending_launch());
+}

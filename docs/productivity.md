@@ -1,10 +1,9 @@
 # Productivity integration
 
-This source tree implements native clipboard sharing and a single continuous
-multi-display stream. Both features are opt in on the Moonlight client and
-require the matching builds. **A complete Windows build and an end-to-end
-Windows hardware test have not been performed.** This is not yet a validated
-installer.
+This source tree adds native clipboard sharing, a combined multi-display stream,
+and per-monitor streams. All features are opt-in on the Moonlight client and
+require matching builds. **A complete Windows build and an end-to-end Windows
+hardware test have not been performed.**
 
 The clipboard core lives in `src/productivity/clipboard.h` and
 `src/productivity/clipboard.cpp`. Its `Manager` interface and descriptor
@@ -13,21 +12,24 @@ byte-identical copy so that neither application depends on the other's GUI.
 
 ## Negotiation and fallbacks
 
-Two feature bits extend the existing Sunshine/Moonlight negotiation:
+Productivity feature bits live in a private high range (`src/compat/moonlight.h`)
+so they do not collide with upstream `platf::platform_caps` (`0x01`, `0x02`,
+`0x04`). Host (`LI_FF_*`) and client (`ML_FF_*`) use the same bit value:
 
-| Feature | `LI_FF_*` and corresponding Moonlight bit |
+| Feature | `LI_FF_*` and `ML_FF_*` value |
 |---|---:|
-| Native clipboard, version 1 | `0x04` |
-| Combined display, version 1 | `0x08` |
+| `CLIPBOARD_V1` | `0x00100000` |
+| `COMBINED_DISPLAY_V1` | `0x00200000` |
+| `CLIPBOARD_EXT_FORMATS_V1` | `0x00400000` |
+| `PRODUCTIVITY_BULK_V1` | `0x00800000` |
+| `PER_MONITOR_V1` | `0x01000000` |
 
-A stock peer ignores the new flags. Normal single-display capture remains the
-default. Moonlight advertises clipboard support only when its preference is
-enabled. The clipboard worker requires Sunshine, paired encrypted control V2,
-and the negotiated bit. Without these conditions, the existing single-display
-and UTF-8 text-paste paths remain in use instead.
+A stock peer ignores these flags. Normal single-display capture stays the
+default. On Windows, the host advertises `LI_FF_PER_MONITOR_V1`.
 
-The control type is `0x5505`. Every message uses the ordinary encrypted control
-V2 envelope. No separate unencrypted clipboard socket is created.
+The ENet clipboard control type is `0x5580` (`stream::CLIPBOARD_CONTROL_TYPE`).
+It leaves upstream slots `0x5504` and `0x5505` free. Every message uses the
+encrypted control V2 envelope.
 
 ## Clipboard transport
 
@@ -116,6 +118,35 @@ Overlapping/cloned outputs, non-identity rotation, mixed or changing capture
 formats, geometry changes, and failures to share a texture fail explicitly.
 They are not silent omissions of an output. Single-display mode does not select
 the combined backend.
+
+## Per-monitor streams
+
+Per-monitor mode runs one normal stream session per host monitor on Windows.
+
+- **`GET /displaylist`** (HTTPS only, paired client with a running stream, else
+  `403`) returns the live capturable monitors in upstream PR #6302 XML format:
+  `<Display>` elements with `<Name>`, `<Active>`, optional `<FriendlyName>`,
+  `<X>`, `<Y>`, `<Width>`, `<Height>`, `<Primary>`, and optional `<Rotation>`,
+  `<RefreshX100>`, and `<Hdr>`. Status `503` means capture is starting or
+  reinitializing.
+- **`/launch` and `/resume`** accept `display=<Name>` (exact, case-sensitive,
+  percent-encoded) or empty `display=` (pin to the default capture display).
+  Unknown or invalid names return `404` and start no session. Pinned sessions
+  skip `display_device::configure_display()` and return `<ProductivityDisplay>`
+  with the display rectangle and virtual-desktop bounding box.
+- **Overlapping launches:** if another launch is still pending RTSP setup,
+  `/launch` and `/resume` return `503` (`Another stream is starting`) before
+  changing display modes or starting an app.
+- **Capture isolation:** capture workers are keyed by `(encoder, pinned_display)`
+  in `src/video_capture_groups.h`. Pinned workers ignore global switch-display
+  hotkeys and never fall back to another monitor. If a pinned display disappears,
+  its worker retries for 30 s and then ends only that session.
+- **Secondary sessions:** `productivitySecondary=1` skips audio capture, skips
+  clipboard startup, and isolates input state so secondary windows do not steal
+  the primary session's active input mailbox.
+- **Absolute mouse:** sessions launched with `display` map absolute mouse
+  coordinates across the full virtual desktop (`[0, env_width] x [0, env_height]`).
+  Sessions without `display` keep single-monitor mapping.
 
 ## What has been checked
 

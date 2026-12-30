@@ -38,16 +38,35 @@ extern "C" {
   #pragma pop_macro("EAGAIN")
 #endif
 
-// Productivity protocol extensions are opt-in per streaming session.
+// Productivity protocol extensions use a private high range so they never collide
+// with upstream platform_caps (0x01, 0x02, 0x04) or ML_FF_* bits.
 #ifndef LI_FF_CLIPBOARD_V1
-  #define LI_FF_CLIPBOARD_V1 0x04
+  #define LI_FF_CLIPBOARD_V1 0x00100000
 #endif
 #ifndef LI_FF_COMBINED_DISPLAY_V1
-  #define LI_FF_COMBINED_DISPLAY_V1 0x08
+  #define LI_FF_COMBINED_DISPLAY_V1 0x00200000
+#endif
+#ifndef LI_FF_CLIPBOARD_EXT_FORMATS_V1
+  #define LI_FF_CLIPBOARD_EXT_FORMATS_V1 0x00400000
+#endif
+#ifndef LI_FF_PRODUCTIVITY_BULK_V1
+  #define LI_FF_PRODUCTIVITY_BULK_V1 0x00800000
+#endif
+#ifndef LI_FF_PER_MONITOR_V1
+  #define LI_FF_PER_MONITOR_V1 0x01000000
 #endif
 #ifndef ML_FF_CLIPBOARD_V1
-  #define ML_FF_CLIPBOARD_V1 0x04
+  #define ML_FF_CLIPBOARD_V1 0x00100000
 #endif
 #ifndef ML_FF_COMBINED_DISPLAY_V1
-  #define ML_FF_COMBINED_DISPLAY_V1 0x08
+  #define ML_FF_COMBINED_DISPLAY_V1 0x00200000
+#endif
+#ifndef ML_FF_CLIPBOARD_EXT_FORMATS_V1
+  #define ML_FF_CLIPBOARD_EXT_FORMATS_V1 0x00400000
+#endif
+#ifndef ML_FF_PRODUCTIVITY_BULK_V1
+  #define ML_FF_PRODUCTIVITY_BULK_V1 0x00800000
+#endif
+#ifndef ML_FF_PER_MONITOR_V1
+  #define ML_FF_PER_MONITOR_V1 0x01000000
 #endif

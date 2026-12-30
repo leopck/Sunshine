@@ -26,6 +26,19 @@
 // local includes
 #include "crypto.h"
 
+namespace display_device {
+  struct EnumeratedDevice;
+}
+
+namespace productivity {
+  struct display_assignment_t;
+  struct display_info_t;
+}
+
+namespace video {
+  class display_switch_state_t;
+}
+
 /**
  * @brief Contains all the functions and variables related to the nvhttp (GameStream) server.
  */
@@ -462,23 +475,47 @@ namespace nvhttp {
    */
   uint32_t get_codec_mode_flags();
 
+  /**
+   * @brief Format live capture outputs as a `GET /displaylist` XML document.
+   *
+   * @param switches Live output state shared by active capture workers.
+   * @param devices Desktop devices used to enrich matching capture selectors.
+   * @param host_displays Optional DXGI host display metadata (geometry, rotation, refresh, HDR).
+   * @return Formatted XML response (status 200 with displays, or 503 while capture is unavailable).
+   */
+  std::string display_list_xml(
+    const video::display_switch_state_t &switches,
+    const std::vector<display_device::EnumeratedDevice> &devices,
+    const std::vector<productivity::display_info_t> &host_displays = {}
+  );
+
+  /**
+   * @brief Append `<ProductivityDisplay>` with display and virtual-desktop rectangles to a launch/resume XML tree.
+   */
+  void put_productivity_display(
+    boost::property_tree::ptree &tree,
+    const productivity::display_assignment_t &assignment
+  );
+
 #ifdef SUNSHINE_TESTS
   /**
    * @brief Test-only accessors for paired-client authorization state.
    */
   namespace test_support {
     /**
-     * @brief Create the production HTTPS server with its app asset endpoint and expose its callback lifetime guard.
+     * @brief Create the HTTPS server with app asset and display endpoints and expose its callback lifetime guard.
      *
      * @param certificate_file Path to the server certificate PEM file.
      * @param private_key_file Path to the matching private key PEM file.
      * @param handler_scope Receives the scope runner that prevents destruction during callbacks.
+     * @param verify_clients Enable paired-client verification and the test session-owner probe.
      * @return HTTPS server ready for test endpoint configuration.
      */
     std::unique_ptr<SimpleWeb::ServerBase<SunshineHTTPS>> make_https_server(
       const std::string &certificate_file,
       const std::string &private_key_file,
-      std::shared_ptr<SimpleWeb::ScopeRunner> &handler_scope
+      std::shared_ptr<SimpleWeb::ScopeRunner> &handler_scope,
+      bool verify_clients = false
     );
 
     /**

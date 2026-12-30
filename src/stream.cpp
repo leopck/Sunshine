@@ -32,13 +32,6 @@
 // Keep this separate so clang-format preserves the include order.
 #include "compat/moonlight.h"
 
-#ifndef LI_FF_CLIPBOARD_EXT_FORMATS_V1
-  #define LI_FF_CLIPBOARD_EXT_FORMATS_V1 0x00400000
-#endif
-#ifndef ML_FF_CLIPBOARD_EXT_FORMATS_V1
-  #define ML_FF_CLIPBOARD_EXT_FORMATS_V1 0x00000040
-#endif
-
 // local includes
 #include "config.h"
 #include "display_device.h"
@@ -100,7 +93,7 @@ static const std::array<short, 18> packetTypes = {
   0x5502,  // Set RGB LED (Sunshine protocol extension)
   0x5503,  // Set Adaptive triggers (Sunshine protocol extension)
   0x5504,  // Set player indicator LEDs (Sunshine protocol extension)
-  0x5505,  // Clipboard (Sunshine productivity protocol extension)
+  static_cast<short>(stream::CLIPBOARD_CONTROL_TYPE),  // Clipboard (Sunshine productivity protocol extension)
 };
 
 namespace asio = boost::asio;
@@ -780,6 +773,7 @@ namespace stream {
     std::string client_cert;  ///< PEM certificate for the paired client owning the stream.
     std::string client_name;  ///< Friendly client name from initial pairing.
     std::string input_session_id;  ///< Stable client identity used to retain input devices across resume.
+    bool productivity_secondary {false};  ///< True for secondary per-monitor sessions without audio capture.
 
     safe::mail_raw_t::event_t<bool> shutdown_event;  ///< Event raised when the stream should shut down.
     safe::signal_t controlEnd;  ///< Signal raised when the control channel exits.
@@ -2715,8 +2709,10 @@ namespace stream {
 
       BOOST_LOG(debug) << "Waiting for video to end..."sv;
       session.videoThread.join();
-      BOOST_LOG(debug) << "Waiting for audio to end..."sv;
-      session.audioThread.join();
+      if (session.audioThread.joinable()) {
+        BOOST_LOG(debug) << "Waiting for audio to end..."sv;
+        session.audioThread.join();
+      }
       BOOST_LOG(debug) << "Waiting for control to end..."sv;
       session.controlEnd.view();
 
@@ -2726,6 +2722,10 @@ namespace stream {
       // Reset input on session stop to avoid stuck repeated keys
       BOOST_LOG(debug) << "Resetting Input..."sv;
       input::reset(session.input, session.mail);
+      if (session.productivity_secondary) {
+        // Release the secondary session's isolated input entry so repeated child launches never leak.
+        input::terminate_gamepads(session.input_session_id);
+      }
 
       // If this is the last session, invoke the platform callbacks
       if (--running_sessions == 0) {
@@ -2769,7 +2769,8 @@ namespace stream {
         config::input.clipboard_client_acl,
         session.client_name
       );
-      if (clipboard_acl != ClipboardAcl::Off &&
+      if (!session.productivity_secondary &&
+          clipboard_acl != ClipboardAcl::Off &&
           (session.config.mlFeatureFlags & ML_FF_CLIPBOARD_V1) &&
           session.config.controlProtocolType == 13 &&
           (session.config.encryptionFlagsEnabled & SS_ENC_CONTROL_V2)) {
@@ -2804,7 +2805,9 @@ namespace stream {
 
       session.pingTimeout = std::chrono::steady_clock::now() + config::stream.ping_timeout;
 
-      session.audioThread = std::jthread {audioThread, &session};
+      if (!session.productivity_secondary) {
+        session.audioThread = std::jthread {audioThread, &session};
+      }
       session.videoThread = std::jthread {videoThread, &session};
 
       session.state.store(state_e::RUNNING, std::memory_order_relaxed);
@@ -2832,7 +2835,13 @@ namespace stream {
       session->launch_session_id = launch_session.id;
       session->client_cert = launch_session.client_cert;
       session->client_name = launch_session.client_name;
-      session->input_session_id = launch_session.client_cert.empty() ? launch_session.unique_id : launch_session.client_cert;
+      session->productivity_secondary = launch_session.productivity_secondary;
+      const auto base_input_id = launch_session.client_cert.empty() ? launch_session.unique_id : launch_session.client_cert;
+      // Secondary per-monitor sessions use an isolated input identity so they do not
+      // replace the primary session's active input mailbox in input::alloc().
+      session->input_session_id = session->productivity_secondary
+        ? (base_input_id + ":productivity-secondary:" + std::to_string(launch_session.id))
+        : base_input_id;
 
       session->config = config;
 
@@ -2903,4 +2912,10 @@ namespace stream {
       return session;
     }
   }  // namespace session
+
+#ifdef SUNSHINE_TESTS
+  std::uint16_t test_clipboard_packet_type() {
+    return static_cast<std::uint16_t>(packetTypes[IDX_CLIPBOARD]);
+  }
+#endif
 }  // namespace stream

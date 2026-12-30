@@ -5,6 +5,7 @@
 // standard includes
 #include <array>
 #include <cmath>
+#include <map>
 #include <thread>
 #include <utility>
 
@@ -50,6 +51,7 @@ using D3DKMT_GPU_PREFERENCE_QUERY_STATE = _D3DKMT_GPU_PREFERENCE_QUERY_STATE;  /
 #include "src/display_device.h"
 #include "src/logging.h"
 #include "src/platform/common.h"
+#include "src/productivity_displays.h"
 #include "src/video.h"
 
 namespace platf {
@@ -1194,3 +1196,144 @@ namespace platf {
     }
   }
 }  // namespace platf
+
+namespace productivity {
+  std::vector<display_info_t> enumerate_host_displays() {
+    std::vector<display_info_t> result;
+
+    // QueryDisplayConfig is read-only and gives exact rational refresh rates and friendly monitor names
+    // without touching Desktop Duplication sessions on running capture threads.
+    struct ccd_info_t {
+      std::string friendly_name;
+      int refresh_x100 = 0;
+    };
+    std::map<std::wstring, ccd_info_t> ccd_by_device;
+    {
+      UINT32 path_count = 0;
+      UINT32 mode_count = 0;
+      if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &path_count, &mode_count) == ERROR_SUCCESS && path_count > 0) {
+        std::vector<DISPLAYCONFIG_PATH_INFO> paths(path_count);
+        std::vector<DISPLAYCONFIG_MODE_INFO> modes(mode_count);
+        if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &path_count, paths.data(), &mode_count, modes.data(), nullptr) == ERROR_SUCCESS) {
+          paths.resize(path_count);
+          for (const auto &path : paths) {
+            DISPLAYCONFIG_SOURCE_DEVICE_NAME source_name {};
+            source_name.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+            source_name.header.size = sizeof(source_name);
+            source_name.header.adapterId = path.sourceInfo.adapterId;
+            source_name.header.id = path.sourceInfo.id;
+            if (DisplayConfigGetDeviceInfo(&source_name.header) != ERROR_SUCCESS) {
+              continue;
+            }
+
+            ccd_info_t entry;
+            entry.refresh_x100 = refresh_rate_x100(
+              path.targetInfo.refreshRate.Numerator,
+              path.targetInfo.refreshRate.Denominator
+            );
+
+            DISPLAYCONFIG_TARGET_DEVICE_NAME target_name {};
+            target_name.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
+            target_name.header.size = sizeof(target_name);
+            target_name.header.adapterId = path.targetInfo.adapterId;
+            target_name.header.id = path.targetInfo.id;
+            if (DisplayConfigGetDeviceInfo(&target_name.header) == ERROR_SUCCESS &&
+                target_name.monitorFriendlyDeviceName[0] != L'\0') {
+              entry.friendly_name = utf_utils::to_utf8(target_name.monitorFriendlyDeviceName);
+            }
+
+            ccd_by_device[source_name.viewGdiDeviceName] = std::move(entry);
+          }
+        }
+      }
+    }
+
+    platf::dxgi::factory1_t factory;
+    const HRESULT factory_status = CreateDXGIFactory1(IID_IDXGIFactory1, (void **) &factory);
+    if (FAILED(factory_status)) {
+      BOOST_LOG(error) << "Failed to create DXGIFactory1 for display enumeration [0x"sv
+                       << util::hex(factory_status).to_string_view() << ']';
+      return result;
+    }
+
+    const auto adapter_filter = utf_utils::from_utf8(config::video.adapter_name);
+    auto outputs_status = S_OK;
+    const HRESULT adapter_status = platf::dxgi::for_each_adapter<platf::dxgi::adapter_t>(
+      factory.get(),
+      [&](platf::dxgi::adapter_t &adapter) {
+        DXGI_ADAPTER_DESC1 adapter_desc {};
+        adapter->GetDesc1(&adapter_desc);
+        if (!adapter_filter.empty() && adapter_desc.Description != adapter_filter) {
+          return true;
+        }
+
+        outputs_status = platf::dxgi::for_each_output<platf::dxgi::output_t>(
+          adapter.get(),
+          [&](platf::dxgi::output_t &output) {
+            DXGI_OUTPUT_DESC desc {};
+            output->GetDesc(&desc);
+            if (!desc.AttachedToDesktop) {
+              return true;
+            }
+
+            display_info_t info;
+            info.name = utf_utils::to_utf8(desc.DeviceName);
+            if (!is_valid_display_name(info.name)) {
+              return true;
+            }
+
+            info.has_geometry = true;
+            info.x = desc.DesktopCoordinates.left;
+            info.y = desc.DesktopCoordinates.top;
+            info.width = desc.DesktopCoordinates.right - desc.DesktopCoordinates.left;
+            info.height = desc.DesktopCoordinates.bottom - desc.DesktopCoordinates.top;
+
+            if (desc.Monitor) {
+              MONITORINFOEXW monitor_info {};
+              monitor_info.cbSize = sizeof(monitor_info);
+              if (GetMonitorInfoW(desc.Monitor, &monitor_info)) {
+                info.primary = (monitor_info.dwFlags & MONITORINFOF_PRIMARY) != 0;
+              }
+            }
+
+            info.has_mode_details = true;
+            info.rotation = dxgi_rotation_to_degrees(static_cast<int>(desc.Rotation));
+
+            platf::dxgi::output6_t output6 {};
+            if (SUCCEEDED(output->QueryInterface(IID_IDXGIOutput6, (void **) &output6))) {
+              DXGI_OUTPUT_DESC1 desc1 {};
+              output6->GetDesc1(&desc1);
+              info.hdr = (desc1.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020);
+            }
+
+            if (const auto ccd_it = ccd_by_device.find(desc.DeviceName); ccd_it != ccd_by_device.end()) {
+              info.friendly_name = ccd_it->second.friendly_name;
+              info.refresh_x100 = ccd_it->second.refresh_x100;
+            }
+            if (info.refresh_x100 <= 0) {
+              DEVMODEW dm {};
+              dm.dmSize = sizeof(dm);
+              if (EnumDisplaySettingsExW(desc.DeviceName, ENUM_CURRENT_SETTINGS, &dm, 0) && dm.dmDisplayFrequency > 1) {
+                info.refresh_x100 = static_cast<int>(dm.dmDisplayFrequency) * 100;
+              }
+            }
+
+            result.emplace_back(std::move(info));
+            return true;
+          }
+        );
+
+        return SUCCEEDED(outputs_status);
+      }
+    );
+
+    if (FAILED(outputs_status) || FAILED(adapter_status)) {
+      BOOST_LOG(error) << "Failed to enumerate DXGI displays for /displaylist [adapter=0x"sv
+                       << util::hex(adapter_status).to_string_view()
+                       << ", output=0x"sv << util::hex(outputs_status).to_string_view() << ']';
+      return {};
+    }
+
+    return result;
+  }
+}  // namespace productivity

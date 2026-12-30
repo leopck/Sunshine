@@ -35,6 +35,7 @@ extern "C" {
 #include "logging.h"
 #include "platform/common.h"
 #include "platform/virtualhid_input.h"
+#include "productivity_displays.h"
 #include "thread_pool.h"
 #include "utility.h"
 
@@ -873,41 +874,19 @@ namespace input {
       return std::nullopt;
     }
 
-    auto scalarX = touch_port.width / size.first;
-    auto scalarY = touch_port.height / size.second;
-
-    float x = std::clamp(val.first, 0.0f, size.first) * scalarX;
-    float y = std::clamp(val.second, 0.0f, size.second) * scalarY;
-
-    auto offsetX = touch_port.client_offsetX;
-    auto offsetY = touch_port.client_offsetY;
-
-    x = std::clamp(x, offsetX, (size.first * scalarX) - offsetX);
-    y = std::clamp(y, offsetY, (size.second * scalarY) - offsetY);
-
-    /*
-    x and y here below have the coordinates of the surface of the streaming resolution,
-    and are dependent on how that comes configured from the client (scalar_inv is calculated
-    from the proportion of that and the device's **physical** size).
-    */
-    x = (x - offsetX) * touch_port.scalar_inv;
-    y = (y - offsetY) * touch_port.scalar_inv;
-
-    /*
-    This final operation is a bit weird and has been brought about with lots of trial and error. A better
-    way to do this may exist.
-
-    Basically, this is what makes the touchscreen map to the logical virtual input coordinates properly.
-    Since the virtual input dimensions are logical (because scaling breaks everything otherwise), using the previous
-    x and y coordinates would be incorrect when screens are scaled, because the touch port is smaller (or larger)
-    by a factor (that factor is touch_port.scalar_tpcoords), and that factor must be used to account for that difference
-    when moving the cursor. Otherwise, it will move either slower or faster than your finger proportionally to
-    scalar_tpcoords, and be offset *inversely* proportionally to scalar_tpcoords. So you must account for both differences
-    by multiplying and dividing.
-    */
-    float final_x = (x + touch_port.offset_x * touch_port.scalar_tpcoords) / touch_port.scalar_tpcoords;
-    float final_y = (y + touch_port.offset_y * touch_port.scalar_tpcoords) / touch_port.scalar_tpcoords;
-    return std::pair {final_x, final_y};
+    const productivity::abs_mouse_port_t port {
+      .offset_x = touch_port.offset_x,
+      .offset_y = touch_port.offset_y,
+      .width = touch_port.width,
+      .height = touch_port.height,
+      .env_width = touch_port.env_width,
+      .env_height = touch_port.env_height,
+      .client_offset_x = touch_port.client_offsetX,
+      .client_offset_y = touch_port.client_offsetY,
+      .scalar_inv = touch_port.scalar_inv,
+      .scalar_tpcoords = touch_port.scalar_tpcoords,
+    };
+    return productivity::map_client_to_touchport(port, val.first, val.second, size.first, size.second);
   }
 
   /**

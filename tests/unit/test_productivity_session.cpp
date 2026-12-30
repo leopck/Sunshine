@@ -867,3 +867,42 @@ TEST(ProductivityClipboardTests, HostToClientOnlyRejectsInboundDataWhileAllowing
   host.stop();
   fake_managers.erase(host_manager);
 }
+
+namespace stream {
+  std::uint16_t test_clipboard_packet_type();
+}
+
+/**
+ * @brief Outgoing clipboard frames encode the exact control-stream table type (0x5580, little endian).
+ */
+TEST(ProductivityClipboardTests, EnvelopeTypeMatchesControlStreamTableEntry) {
+  ASSERT_EQ(stream::CLIPBOARD_CONTROL_TYPE, 0x5580U);
+  EXPECT_EQ(stream::test_clipboard_packet_type(), stream::CLIPBOARD_CONTROL_TYPE);
+
+  stream::ProductivityClipboard host;
+  ASSERT_TRUE(host.start());
+  auto *host_manager = last_started_manager;
+  ASSERT_NE(host_manager, nullptr);
+
+  const auto payload = patternPayload(16, 7);
+  const int fd = temporaryDescriptor(payload);
+  ASSERT_GE(fd, 0);
+  fake_managers[host_manager].send(1, payload.size(), fd);
+
+  std::string emitted;
+  host.pump([&](const std::string_view &frame) {
+    emitted.assign(frame.data(), frame.size());
+    return 0;
+  });
+
+  ASSERT_GE(emitted.size(), 4U);
+  const std::uint16_t envelope_type = static_cast<std::uint16_t>(
+    static_cast<std::uint8_t>(emitted[0]) |
+    (static_cast<std::uint16_t>(static_cast<std::uint8_t>(emitted[1])) << 8)
+  );
+  EXPECT_EQ(envelope_type, stream::CLIPBOARD_CONTROL_TYPE);
+  EXPECT_EQ(envelope_type, stream::test_clipboard_packet_type());
+
+  host.stop();
+  fake_managers.erase(host_manager);
+}

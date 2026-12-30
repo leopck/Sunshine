@@ -61,6 +61,7 @@ namespace video {
     int chromaSamplingType;  ///< Chroma sampling type: 0 = 4:2:0, 1 = 4:4:4.
     int enableIntraRefresh;  ///< Intra refresh setting: 0 = disabled, 1 = enabled.
     bool captureCombinedDisplay = false;  ///< Capture and compose every monitor into one virtual-desktop stream.
+    std::string pinnedDisplay {};  ///< Exact host display selector for pinned per-monitor capture; empty = unpinned.
   };
 
   /**

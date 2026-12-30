@@ -10,6 +10,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <string_view>
 
 // local includes
 #include "crypto.h"
@@ -108,14 +109,24 @@ namespace rtsp_stream {
     std::string rtsp_url_scheme;  ///< URL scheme selected by the RTSP SETUP flow.
     uint32_t rtsp_iv_counter;  ///< Counter value mixed into encrypted RTSP IVs.
     std::string client_cert;  ///< PEM certificate for the paired Moonlight client.
+    std::string pinned_display;  ///< Optional host display selector pinned for this session; empty = unpinned.
+    bool productivity_secondary = false;  ///< True for secondary per-monitor sessions without audio capture.
   };
 
   /**
    * @brief Queue a launch session until the RTSP client connects.
    *
    * @param launch_session Session state prepared by the GameStream launch handler.
+   * @return True when queued; false when another launch session is already pending.
    */
-  void launch_session_raise(std::shared_ptr<launch_session_t> launch_session);
+  [[nodiscard]] bool launch_session_raise(std::shared_ptr<launch_session_t> launch_session);
+
+  /**
+   * @brief Report whether a launch session is currently waiting for its RTSP connection.
+   *
+   * @return True when a pending launch session occupies the slot.
+   */
+  bool has_pending_launch();
 
   /**
    * @brief Clear state for the specified launch session.
@@ -128,6 +139,13 @@ namespace rtsp_stream {
    * @return Count of active sessions.
    */
   int session_count();
+
+  /**
+   * @brief Check whether a paired client currently has a running stream.
+   * @param cert PEM certificate of the requesting HTTPS connection.
+   * @return True only for a live session owned by that certificate.
+   */
+  bool has_running_session(std::string_view cert);
 
   /**
    * @brief Terminates all running streaming sessions.

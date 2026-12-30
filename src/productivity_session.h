@@ -12,6 +12,13 @@
 
 namespace stream {
   /**
+   * @brief Control-stream V2 message type for native clipboard packets.
+   *
+   * Uses a private high slot so upstream Sunshine 0x5504 and 0x5505 remain free.
+   */
+  inline constexpr std::uint16_t CLIPBOARD_CONTROL_TYPE = 0x5580;
+
+  /**
    * @brief Per-client clipboard synchronization policy.
    */
   enum class ClipboardAcl {

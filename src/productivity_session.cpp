@@ -300,8 +300,7 @@ namespace stream {
                                            std::uint64_t offset, const std::uint8_t *data,
                                            std::size_t size) {
       std::vector<std::uint8_t> result(packet_header_size + size);
-      result[0] = 0x05;
-      result[1] = 0x55;
+      put16(result.data(), CLIPBOARD_CONTROL_TYPE);
       put16(result.data() + 2, payload_header_size + size);
       put16(result.data() + 4, protocol_version);
       put16(result.data() + 6, flags);

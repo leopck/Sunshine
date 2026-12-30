@@ -6,13 +6,6 @@
 
 #include "compat/moonlight.h"
 
-#ifndef LI_FF_CLIPBOARD_EXT_FORMATS_V1
-  #define LI_FF_CLIPBOARD_EXT_FORMATS_V1 0x00400000
-#endif
-#ifndef ML_FF_CLIPBOARD_EXT_FORMATS_V1
-  #define ML_FF_CLIPBOARD_EXT_FORMATS_V1 0x00000040
-#endif
-
 extern "C" {
 #include <moonlight-common-c/src/Rtsp.h>
 }
@@ -23,6 +16,7 @@ extern "C" {
 #include <cctype>
 #include <chrono>
 #include <format>
+#include <mutex>
 #include <set>
 #include <unordered_map>
 #include <utility>
@@ -579,15 +573,25 @@ namespace rtsp_stream {
     }
 
     /**
+     * @brief Check whether a launch session is currently pending RTSP connection.
+     */
+    bool has_pending_launch() {
+      std::lock_guard lock {_launch_mutex};
+      return static_cast<bool>(launch_event.view(0s));
+    }
+
+    /**
      * @brief Launch a new streaming session.
      * @note If the client does not begin streaming within the ping_timeout,
      *       the session will be discarded.
      * @param launch_session Streaming session information.
+     * @return True if queued; false if another launch session is already pending.
      */
-    void session_raise(std::shared_ptr<launch_session_t> launch_session) {
-      // If a launch event is still pending, don't overwrite it.
+    bool session_raise(std::shared_ptr<launch_session_t> launch_session) {
+      std::lock_guard lock {_launch_mutex};
+      // If a launch event is still pending, refuse rather than silently dropping it.
       if (launch_event.view(0s)) {
-        return;
+        return false;
       }
 
       // Raise the new launch session to prepare for the RTSP handshake
@@ -597,12 +601,14 @@ namespace rtsp_stream {
       raised_timer.expires_after(config::stream.ping_timeout);
       raised_timer.async_wait([this](const boost::system::error_code &ec) {
         if (!ec) {
+          std::lock_guard timeout_lock {_launch_mutex};
           auto discarded = launch_event.pop(0s);
           if (discarded) {
             BOOST_LOG(debug) << "Event timeout: "sv << discarded->unique_id;
           }
         }
       });
+      return true;
     }
 
     /**
@@ -610,6 +616,7 @@ namespace rtsp_stream {
      * @param launch_session_id The ID of the session to clear.
      */
     void session_clear(uint32_t launch_session_id) {
+      std::lock_guard lock {_launch_mutex};
       // We currently only support a single pending RTSP session,
       // so the ID should always match the one for that session.
       auto launch_session = launch_event.view(0s);
@@ -618,7 +625,7 @@ namespace rtsp_stream {
           BOOST_LOG(error) << "Attempted to clear unexpected session: "sv << launch_session_id << " vs "sv << launch_session->id;
         } else {
           raised_timer.cancel();
-          launch_event.pop();
+          launch_event.pop(0s);
         }
       }
     }
@@ -630,6 +637,16 @@ namespace rtsp_stream {
     int session_count() {
       auto lg = _session_slots.lock();
       return (int) _session_slots->size();
+    }
+
+    /**
+     * @brief Check whether a paired client owns a running stream while session slots are locked.
+     */
+    bool has_running_session(std::string_view cert) {
+      auto lg = _session_slots.lock();
+      return !cert.empty() && std::ranges::any_of(*_session_slots, [cert](const auto &slot) {
+        return stream::session::state(*slot) == stream::session::state_e::RUNNING && stream::session::client_cert(*slot) == cert;
+      });
     }
 
     safe::event_t<std::shared_ptr<launch_session_t>> launch_event;  ///< Launch event.
@@ -732,6 +749,7 @@ namespace rtsp_stream {
     std::unordered_map<std::string_view, cmd_func_t> _map_cmd_cb;
 
     sync_util::sync_t<std::set<std::shared_ptr<stream::session_t>>> _session_slots;
+    std::mutex _launch_mutex;
 
     boost::asio::io_context io_context;
     tcp::acceptor acceptor {io_context};
@@ -783,8 +801,12 @@ namespace rtsp_stream {
   /**
    * @brief Queue a launch session until the RTSP client connects.
    */
-  void launch_session_raise(std::shared_ptr<launch_session_t> launch_session) {
-    server.session_raise(std::move(launch_session));
+  bool launch_session_raise(std::shared_ptr<launch_session_t> launch_session) {
+    return server.session_raise(std::move(launch_session));
+  }
+
+  bool has_pending_launch() {
+    return server.has_pending_launch();
   }
 
   void launch_session_clear(uint32_t launch_session_id) {
@@ -796,6 +818,10 @@ namespace rtsp_stream {
     server.clear(false);
 
     return server.session_count();
+  }
+
+  bool has_running_session(std::string_view cert) {
+    return server.has_running_session(cert);
   }
 
   void terminate_sessions() {
@@ -979,6 +1005,7 @@ namespace rtsp_stream {
     if (video::last_encoder_probe_supports_combined_display) {
       feature_flags |= LI_FF_COMBINED_DISPLAY_V1;
     }
+    feature_flags |= LI_FF_PER_MONITOR_V1;
 #endif
     ss << "a=x-ss-general.featureFlags:" << feature_flags << std::endl;
 #ifdef _WIN32
@@ -1240,8 +1267,10 @@ namespace rtsp_stream {
       // Optionally cap the encode resolution below what the client requested: encoder latency
       // scales with pixel count, and the capture backend already scales to the encode resolution.
       config::cap_stream_resolution(config.monitor.width, config.monitor.height);
+      config.monitor.pinnedDisplay = session.pinned_display;
 #ifdef _WIN32
-      if ((config.mlFeatureFlags & ML_FF_COMBINED_DISPLAY_V1) &&
+      if (session.pinned_display.empty() &&
+          (config.mlFeatureFlags & ML_FF_COMBINED_DISPLAY_V1) &&
           video::last_encoder_probe_supports_combined_display) {
         config.monitor.captureCombinedDisplay = true;
         config.monitor.width = GetSystemMetrics(SM_CXVIRTUALSCREEN);
