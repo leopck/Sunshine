@@ -49,6 +49,11 @@ constexpr UINT kMessageRemote = WM_APP + 1;
 constexpr UINT kMessageStop = WM_APP + 2;
 constexpr UINT_PTR kCaptureTimer = 1;
 constexpr UINT kCaptureDelayMs = 50;
+constexpr UINT kOwnerReplyMs = 100;
+// Retries for a clipboard that is in use: ten quick ones, then slow ones, for
+// about 30 seconds in total.
+constexpr unsigned kQuickCaptureRetries = 10;
+constexpr unsigned kMaxCaptureRetries = 70;
 constexpr std::size_t kIoChunk = 1024 * 1024;
 constexpr std::size_t kMaxRepresentations = 9;
 constexpr std::size_t kMaxFileEntries = 256;
@@ -1321,6 +1326,24 @@ struct FormatMap {
 
 enum class CloneResult { Success, OpenFailed, Stale, NoContent, Invalid };
 
+// Many programs announce a copy first and add the content a moment later (all
+// .NET programs do). GetClipboardData() then waits for the owner, while the owner
+// waits for the clipboard that we hold open, and the user's copy fails. So never
+// open the clipboard while its owner is busy.
+bool clipboardOwnerAnswers() {
+  const HWND owner = GetClipboardOwner();
+  if (!owner) {
+    return true;  // The content is complete and needs no owner.
+  }
+  DWORD_PTR ignored = 0;
+  if (SendMessageTimeoutW(owner, WM_NULL, 0, 0, SMTO_ABORTIFHUNG, kOwnerReplyMs,
+                          &ignored) != 0) {
+    return true;
+  }
+  const DWORD error = GetLastError();
+  return error == ERROR_INVALID_WINDOW_HANDLE || error == ERROR_ACCESS_DENIED;
+}
+
 CloneResult cloneClipboard(HWND owner, DWORD expectedSequence,
                            bool allowExtendedFormats,
                            const std::array<FormatMap, kMaxRepresentations> &maps,
@@ -1330,6 +1353,9 @@ CloneResult cloneClipboard(HWND owner, DWORD expectedSequence,
                            UINT remoteMarker, bool &fromRemote) {
   if (GetClipboardSequenceNumber() != expectedSequence) {
     return CloneResult::Stale;
+  }
+  if (!clipboardOwnerAnswers()) {
+    return CloneResult::OpenFailed;
   }
   ScopedClipboard clipboard;
   if (!clipboard.open(owner)) {
@@ -1843,7 +1869,7 @@ struct Manager::Impl {
     diagnostics = std::move(diagnostic);
     options = startOptions;
     localPending = false;
-    openRetryUsed = false;
+    captureRetries = 0;
     suppressedSequence = 0;
     stopping = false;
     initDone = false;
@@ -2090,7 +2116,7 @@ struct Manager::Impl {
     observedSequence = sequence;
     suppressedSequence = sequence;
     localPending = false;
-    openRetryUsed = false;
+    captureRetries = 0;
     KillTimer(window, kCaptureTimer);
   }
 
@@ -2117,19 +2143,19 @@ struct Manager::Impl {
     if (sequence == suppressedSequence) {
       suppressedSequence = 0;
       localPending = false;
-      openRetryUsed = false;
+      captureRetries = 0;
       KillTimer(window, kCaptureTimer);
       return;
     }
     suppressedSequence = 0;
     if (!options.allowLocalCapture) {
       localPending = false;
-      openRetryUsed = false;
+      captureRetries = 0;
       KillTimer(window, kCaptureTimer);
       return;
     }
     localPending = true;
-    openRetryUsed = false;
+    captureRetries = 0;
     SetTimer(window, kCaptureTimer, kCaptureDelayMs, nullptr);
   }
 
@@ -2157,9 +2183,9 @@ struct Manager::Impl {
         cloneClipboard(window, sequence, options.allowExtendedFormats, formatMaps,
                        formats, sources, outgoingFormat, remoteMarker, fromRemote);
     if (cloned == CloneResult::OpenFailed) {
-      if (!openRetryUsed) {
-        openRetryUsed = true;
-        scheduleLatest(window, 100);
+      if (captureRetries < kMaxCaptureRetries) {
+        scheduleLatest(window, captureRetries < kQuickCaptureRetries ? 100 : 500);
+        ++captureRetries;
       }
       return;
     }
@@ -2516,7 +2542,7 @@ struct Manager::Impl {
   DWORD suppressedSequence = 0;
   DWORD publishedSequence = 0;
   bool localPending = false;
-  bool openRetryUsed = false;
+  unsigned captureRetries = 0;
   std::wstring publishedRoot;
 
   mutable std::mutex telemetryMutex;
